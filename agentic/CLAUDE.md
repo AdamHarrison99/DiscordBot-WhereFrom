@@ -210,12 +210,27 @@ behind it, not the runner itself.
   answered that" is unjudgeable and `TARGET` is chosen blind: the gate kept pointing at a
   question the bot had already replied to, because nothing in its input said so.
   `usable_target` is the backstop — a target the bot has answered (its own reply names it)
-  or one of its own messages is dropped, keeping the score, so the reply still lands but
-  as a plain send. `answered_ids` needs no extra state: the bot's own reply *is* the record.
-- **The reply header follows the judged snapshot, not the live buffer.** `post_ambient`
-  compares the target against `records[-1]`. Against `ambient_buffer.newest_id` a message
-  arriving mid-flight turned a plain send into a reply pointing at the message that had
-  been newest.
+  or one of its own messages is dropped, and a dropped target is **silence**: the gate
+  pointing back at a handled message is not a cue to aim the same remark at someone else,
+  which is exactly how one picture got answered twice. The reply model is never called.
+- **Every ambient post is a discord reply, and that reply *is* the record of what was
+  answered.** `run_ambient` picks the message with `prompting_record` — the judge's target,
+  else the last human, never one already answered — and hands the record to `post_ambient`,
+  so `answered_ids` reads back which messages are handled with no extra state. The plain
+  `send` with an `<@id>` prefix is the degraded path only, for a message discord won't let
+  us reply to. An earlier version replied only above the newest message and mentioned the
+  author otherwise; that left a plain send carrying no reply header, so nothing said which
+  message it had answered and the next round answered it again.
+- **A window with nothing unanswered in it is silence**, decided before the reply is
+  composed rather than after. `prompting_record` returning None means every human message
+  in the buffer already has a reply of the bot's pointing at it — which mention replies
+  cause too, since their echo carries the header. Posting anyway is a message attached to
+  nothing, addressed to nobody.
+- **The bot's own post is buffered where it is sent, not where discord echoes it back.**
+  `remember_ambient` writes an `own_record` into `ambient_buffer` as soon as the send
+  succeeds, carrying the id of what it answered. `ChannelBuffer.add` is idempotent by
+  message id so the gateway echo doesn't double it, and the record carrying `reply_to`
+  wins if the echo lands first — a plain send's echo has no reply header to carry.
 - **The two reply paths keep separate memories, and only ambient writes to both.**
   `ambient.ChannelBuffer` is the channel transcript; `chat_agent.Conversation` is what the
   mention path sends. Nothing bridged them, so a reply to an unprompted message reached the
@@ -223,8 +238,8 @@ behind it, not the runner itself.
   exchange — the bot's line plus the message it answered — into `conversations` once the
   send succeeds. Turns carry the discord message id, and `Conversation.knows` is asked
   before `with_replied_context` adds the replied-to message, so the ordinary case of
-  replying to the answer just given doesn't send it twice. Compared by id, not by text: an
-  ambient plain send carries an `<@id>` prefix the memory line doesn't have.
+  replying to the answer just given doesn't send it twice. Compared by id, not by text: a
+  degraded plain send carries an `<@id>` prefix the memory line doesn't have.
 - **`build_reply_history` annotates other people's turns only.** A turn answering
   something other than the line above it gets `(replying to bravo)`, or `(replying to you)`
   for the bot's own message. Not on assistant turns: the model reads those as its own
@@ -289,9 +304,8 @@ behind it, not the runner itself.
   binds the reply, which is why that side uses auto routing.
 - **`silent=True` and `mention_author=False` on every ambient post.** The client sets
   `replied_user=True`, so a reference without the override pings someone who never asked.
-  A reply to the newest message is visual noise, so that case degrades to a plain `send` —
-  which then carries an `<@id>` prefix from `addressee`, since without a reply header
-  nothing else says who the bot is talking to. `silent=True` keeps that from buzzing anyone.
+  The degraded plain `send` carries an `<@id>` prefix, since without a reply header nothing
+  else says who the bot is talking to; `silent=True` keeps that from buzzing anyone.
 - **Ambient failures are silent, deliberately.** A user who @-mentions the bot deserves "my
   API key isn't working"; a channel that never asked deserves nothing. Both classify
   through `describe_chat_failure`; only the mention path posts the string.
@@ -473,28 +487,75 @@ behind it, not the runner itself.
 - Keep this document lean. Information has to earn its place: no change logs, no reasoning
   narratives, no restating the README or the code.
 
-## Auditing before a commit
 
-Every gate reads the **tracked tree**, not the diff. A diff-shaped audit passes anything
-the diff didn't touch, which is most of what is wrong.
+## Finishing a change
 
-1. **The checks.** All five in `agentic/checks/`, from the repo root with the venv python.
-   Every one prints its own total; a new check has to be added above the summary print.
-2. **The comment gate.** `node agentic/tools/check-comments.mjs .` — with the path. Bare it
-   only sees lines this branch changed and reports clean over a dirty tree. Limits: 2
-   consecutive comment lines, 120 characters a block, 2-line/160-character docstrings (3
-   and 200 for a module), and a list of rationale words that mark a comment which has
-   become an argument. `agentic/tools/README.md` has the table. A hit is fixed by saying
-   less or by moving the sentence here — never by loosening the tool.
-3. **The PII strip.** Anything identifying a person or a machine: names, emails, handles,
-   server or channel ids, absolute paths from a developer's disk, API keys, and quoted
-   messages. Commit messages count; so do comments, docstrings, fixtures and examples. Do
-   it by reading and reasoning, not with a word list — a blacklist passes what it hasn't
-   seen.
-4. **The prompt-wording rule.** No instruction or persona text added to a `.py`.
-5. **Discrimination.** A new check that passes against the unfixed code is not evidence.
-   Break the fix, watch the specific check fail, put it back.
+Sequence is **change → verify → lint comments → changelog → audit → PII sweep → commit
+message**. Never reorder it: the audit can move the diff, and a message written before it
+describes work that no longer matches.
 
+1. **Verify.** Syntax-check what was touched (`node --check`, `bash -n`). Run the
+   harnesses in `agentic/tools/` that cover the area. Where a mechanism is new and
+   cheap to exercise, prove it in isolation rather than asserting it works — a
+   throwaway script in the scratchpad beats a claim in the changelog.
+2. **Lint comments.** `node agentic/tools/check-comments.mjs`. Must be clean. Then read
+   every comment the diff touches by hand: the script catches wording and run length,
+   ¬ whether a comment states *why* or has gone stale. It `SKIP`s `agentic/` wholesale,
+   so nothing under it is machine checked at all.
+3. **Changelog.** Update *both* files per **The two changelogs** below.
+4. **Audit.** Re-read the diff for errors, against each of:
+
+   - Security: injection, path traversal, unsafe deserialization, OWASP top 10.
+   - Efficiency: N+1, unnecessary allocations, redundant I/O, blocking async calls.
+   - Race conditions in event handlers and concurrent operations.
+   - Filesystem operations have proper safety checks.
+   - API endpoints: authorization and input validation gaps.
+   - Process spawning: ¬ shell command strings; every child has a timeout and a
+     kill-the-tree path; ¬ unbounded fan-out.
+
+   Then check the changelogs against the tree — every path in a `**Files:**` line must
+   exist, every named function must still be there, every number must match the code.
+   Re-run the harnesses; a count quoted in an entry is a claim like any other.
+
+   ! **Then audit the changelogs for scope**, every time. Hold every *sentence* the diff
+   adds against what `release` has: `git show release:<path>`, or
+   `git log release..HEAD -- <path>` for the round that introduced it. Text describing a
+   fix to work this branch already shipped is deleted, not moved — not as an entry, not
+   as a bullet, not as a sentence inside the entry that owns the feature. Ask of each
+   added sentence: *would a reader coming from `release` see this as a difference?* If
+   the only thing it describes is the branch's own before-and-after, cut it. A round of
+   work on a branch feature most often means **no changelog edit at all**, in either
+   file. This is the check that catches a diff drifting into a work log.
+5. **PII sweep.** Its own step, run after the audit has settled the diff — never folded
+   into the audit and never skipped, including for docs-only changes. **The repo is
+   public and anything committed stays published**, and `agentic/` ships inside it, so
+   every file there is world-readable at the next release. Sweep the whole tracked tree,
+   ¬ only the diff, and read *everything* the commit touches, not just code: comments,
+   both changelogs, `agentic/` docs, memories, tool scripts, test fixtures, and the
+   commit message itself. Remove or rewrite generic:
+
+   - **Personal identifiers** — account names, usernames, real names, email addresses,
+     tokens and keys, and verbatim quotes of the user — ¬ even paraphrased close.
+   - **Unique system references** — host paths, home paths, IPs, hostnames, UNC and
+     share names, port numbers tied to this install, drive letters, device and OS
+     details, machine names.
+   - **Anything sourced from a gitignored location** — `/data` and `third-party/` are
+     invisible to git but *not* invisible to a copy-paste: character or chat names,
+     folder and chat IDs, preset names, persona names, prompt or message text,
+     connection profile names, secrets and API keys, and third-party subtitle or video
+     content — including as a test fixture.
+
+   ! Scripts and harnesses resolve the repo root from their own location — never
+   hardcode a host path into one, and never use real `/data` content as a fixture.
+   ! **The commit is the moment this becomes irreversible** — git history keeps what a
+   later commit deletes, so the sweep belongs *before* it, ¬ after someone notices. A
+   grep for the obvious markers is a starting point, not the sweep — it cannot catch a
+   paraphrased chat or a name that reads as ordinary prose. Full rule:
+   `agentic/memory/feedback_no-pii-in-repo.md`.
+6. **Commit message.** Provide it; **do not commit.** The user commits by hand after
+   testing.
+
+**The commit message describes the diff and nothing else.**
 ## Status
 
 **Search path verified live** (2026-08-03): `perform_search` returns a correctly formatted
@@ -503,20 +564,21 @@ is unit-tested offline. The SauceNAO fallback landed after that and has **not** 
 verified live.
 
 **@-mention chat is built and works live** (`chat_agent.py`, `plans/MENTION_AGENT_PLAN.md`).
-737 offline checks (150 `chat_agent`, 223 `bot.py` wiring against faked messages, 36
-`web_search`, 68 `page_reader`, 260 `ambient`), plus both paths verified end-to-end
+758 offline checks (150 `chat_agent`, 223 `bot.py` wiring against faked messages, 36
+`web_search`, 68 `page_reader`, 281 `ambient`), plus both paths verified end-to-end
 against the real API — text and an image correctly described, $0.0001–0.002 a reply. `agent_context.md` is read
 at startup only — there is deliberately no reload command, so a personality edit needs a
 restart.
 
 **Ambient replies are built, offline-verified, and the gate is calibrated** (2026-08-26):
-`ambient.py` plus its `bot.py` wiring, 260 checks covering the buffer, every named refusal,
+`ambient.py` plus its `bot.py` wiring, 281 checks covering the buffer, every named refusal,
 the debounce and its deadline, verdict parsing, reply shaping, the gate prompt file and both
 mid-flight aborts. The gate itself has now been run against real models through the real
 `run_ambient` — `agentic/tools/probe_gate.py`, eight transcripts with known answers — and
 `mistralai/mistral-nemo` separates them by 20 points on the current template, which puts
 `AMBIENT_THRESHOLD=50` in the middle of the gap rather than on a guess. The *reply* half
-has still never run against real Discord.
+has now posted in a real channel (2026-09-11), which is how the double-answer above was
+found; the one-post-per-message rule that came out of it is offline-verified only.
 
 **`search_web` and `read_page` are offline-verified only** (2026-08-16): request contract,
 error mapping, redirect and address guards, rationing and the dispatcher are all covered
@@ -526,10 +588,10 @@ shape — `answer_box` / `knowledge_graph` come from the docs, not an observed p
 `fetch_page` end to end through aiohttp, since the real-HTML run went through `urllib` and
 `read_html` directly. One live SerpApi call would settle the first.
 
-**Not yet run against real Discord.** The token has never connected, so these remain
-unproven: gateway login, `tree.sync()` slash-command registration, the context-menu entry
-appearing under Apps, the `?sauce` reply trigger, and every mention path. Exercising them on
-a test server is the next thing to do.
+**Partly run against real Discord.** Gateway login and the ambient reply path are proven
+live (2026-09-11). These remain unproven: `tree.sync()` slash-command registration, the
+context-menu entry appearing under Apps, the `?sauce` reply trigger, and every mention path.
+Exercising them on a test server is the next thing to do.
 
 ## Backlog
 

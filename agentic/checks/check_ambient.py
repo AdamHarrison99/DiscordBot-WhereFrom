@@ -67,6 +67,30 @@ zero = A.ChannelBuffer(0, 600)
 zero.add(CHANNEL, rec(), now=0.0)
 check("a zero-length buffer stores nothing", zero.size(CHANNEL) == 0)
 
+# A post is buffered where it is sent, and discord echoes the same message back.
+mine = A.own_record("said it", name="wherefrom", bot_id=BOT_ID, message_id=7,
+                    answered=3, at=0.0)
+echoed = A.ChannelBuffer(5, 600)
+echoed.add(CHANNEL, mine, now=0.0)
+echoed.add(CHANNEL, rec(author="wherefrom", author_id=BOT_ID, is_bot=True,
+                        text="said it", mid=7, at=0.0), now=0.0)
+check("a message already buffered isn't stored twice", echoed.size(CHANNEL) == 1)
+check("the echo doesn't drop what the post answered",
+      echoed.recent(CHANNEL, now=0.0)[0].reply_to == 3)
+
+# The echo can land first, and a plain send's echo has no reply header at all.
+raced = A.ChannelBuffer(5, 600)
+raced.add(CHANNEL, rec(author="wherefrom", author_id=BOT_ID, is_bot=True,
+                       text="said it", mid=7, at=0.0), now=0.0)
+raced.add(CHANNEL, mine, now=0.0)
+check("an echo that landed first is still only one message", raced.size(CHANNEL) == 1)
+check("and learns what the post answered",
+      raced.recent(CHANNEL, now=0.0)[0].reply_to == 3)
+check("the bot's own record carries what it answered", mine.reply_to == 3)
+check("the bot's own record is marked as a bot's", mine.is_bot is True)
+check("the bot's own record is the answer to it",
+      A.answered_ids([rec(mid=3, at=0.0), mine], BOT_ID) == {3})
+
 # --- local gate ---
 def limits(**kw):
     return A.AmbientLimits(kw.pop("channels", (CHANNEL,)), kw.pop("cooldown", 100))
@@ -328,7 +352,15 @@ check("no target falls back to the last human",
       A.prompting_record(people, None, BOT_ID).author_id == 2)
 check("a channel of only bots has nobody to answer",
       A.prompting_record([people[1]], None, BOT_ID) is None)
-check("addressee still returns an id", A.addressee(people, 1, BOT_ID) == 1)
+
+# The whole point: the same message is never answered a second time.
+handled = [rec(author="alpha", author_id=1, mid=1),
+           rec(author="wherefrom", author_id=BOT_ID, is_bot=True, mid=2, reply_to=1),
+           rec(author="bravo", author_id=2, mid=3)]
+check("an answered target is not who the reply is for",
+      A.prompting_record(handled, 1, BOT_ID).message_id == 3)
+check("the fallback skips an answered message",
+      A.prompting_record(handled[:2], None, BOT_ID) is None)
 
 # The wording is a file, so what the reply is told is checked against that file.
 REPLY = A.load_reply_prompts(repo / "reply_template.example.md")
@@ -409,7 +441,8 @@ check("a gate chain sends models in order", session.bodies[0]["models"] == ["a/o
 check("a gate chain sends no single model key", "model" not in session.bodies[0])
 
 # --- bot.py wiring ---
-B.bot._connection.user = types.SimpleNamespace(id=BOT_ID, bot=True)
+B.bot._connection.user = types.SimpleNamespace(id=BOT_ID, bot=True,
+                                              display_name="wherefrom")
 
 class Attachment:
     def __init__(self, filename, content_type=None):
@@ -572,48 +605,60 @@ B.run_ambient = real_run_ambient
 # --- posting shapes ---
 # On the wall clock the buffer works from, so the TTL doesn't wipe the fixture.
 NOW = time.monotonic()
-posted = Channel()
 records = [rec(mid=10, at=NOW), rec(mid=11, at=NOW + 1), rec(mid=12, at=NOW + 2)]
-B.ambient_buffer = A.ChannelBuffer(12, 600)
-for r in records:
-    B.ambient_buffer.add(CHANNEL, r, now=r.at)
 
-asyncio.run(B.post_ambient(posted, records, None, "text"))
-check("no target -> a plain send", len(posted.sent) == 1 and posted.replied == [])
-check("a plain send is silent", posted.sent[0][1].get("silent") is True)
-
-posted = Channel()
-asyncio.run(B.post_ambient(posted, records, 3, "text"))
-check("targeting the newest message -> a plain send", len(posted.sent) == 1)
-
-posted = Channel()
-asyncio.run(B.post_ambient(posted, records, 1, "text"))
-check("an older target -> a reply", len(posted.replied) == 1 and posted.sent == [])
-check("the reply references the target", posted.replied[0][0] == 10)
-check("the reply is silent", posted.replied[0][2].get("silent") is True)
-# replied_user=True on the client, so omitting this pings someone who never asked.
-check("the reply never pings", posted.replied[0][2].get("mention_author") is False)
-
-class Silenced(Channel):
-    async def send(self, content, **kw):
-        raise B.discord.HTTPException(
-            types.SimpleNamespace(status=403, reason="Forbidden"), "no")
-
-
-# The buffer moves on while the model thinks. The decision follows the snapshot.
-posted = Channel()
-B.ambient_buffer.add(CHANNEL, rec(mid=13, at=NOW + 3), now=NOW + 3)
-asyncio.run(B.post_ambient(posted, records, 3, "text"))
-check("a message arriving mid-flight doesn't create a reply header",
-      len(posted.sent) == 1 and posted.replied == [])
+def fresh_buffer():
+    B.ambient_buffer = A.ChannelBuffer(12, 600)
+    for r in records:
+        B.ambient_buffer.add(CHANNEL, r, now=r.at)
 
 # The two paths keep separate transcripts, and a mention has to find this one.
 def fresh_memory(turns=10):
     B.conversations = B.Conversation(turns, 1800)
 
-fresh_memory()
+fresh_buffer()
 posted = Channel()
-asyncio.run(B.post_ambient(posted, records, 1, "what I said"))
+asyncio.run(B.post_ambient(posted, records[0], "text"))
+check("a post is a reply, never a mention",
+      len(posted.replied) == 1 and posted.sent == [])
+check("the reply references the target", posted.replied[0][0] == 10)
+check("the reply is silent", posted.replied[0][2].get("silent") is True)
+# replied_user=True on the client, so omitting this pings someone who never asked.
+check("the reply never pings", posted.replied[0][2].get("mention_author") is False)
+
+posted = Channel()
+asyncio.run(B.post_ambient(posted, records[-1], "text"))
+check("the last human is replied to like any other", posted.replied[0][0] == 12)
+
+posted = Channel()
+asyncio.run(B.post_ambient(posted, records[2], "text"))
+check("the newest message is replied to like any other", posted.replied[0][0] == 12)
+
+class Silenced(Channel):
+    """Can't post at all: the reply and the plain send both refuse."""
+    async def send(self, content, **kw):
+        raise B.discord.HTTPException(
+            types.SimpleNamespace(status=403, reason="Forbidden"), "no")
+    def get_partial_message(self, mid):
+        class P:
+            async def reply(s, content, **kw):
+                raise B.discord.HTTPException(
+                    types.SimpleNamespace(status=403, reason="Forbidden"), "no")
+        return P()
+
+
+# The buffer moves on while the model thinks. The reply follows the snapshot.
+fresh_buffer()
+B.ambient_buffer.add(CHANNEL, rec(mid=13, at=NOW + 3), now=NOW + 3)
+posted = Channel()
+asyncio.run(B.post_ambient(posted, records[2], "text"))
+check("a message arriving mid-flight doesn't move the reply",
+      posted.replied[0][0] == 12)
+
+fresh_memory()
+fresh_buffer()
+posted = Channel()
+asyncio.run(B.post_ambient(posted, records[0], "what I said"))
 remembered = B.conversations.history(CHANNEL)
 check("an ambient post enters the channel's memory",
       remembered[-1] == {"role": "assistant", "content": "what I said"})
@@ -622,21 +667,37 @@ check("the message it answered goes in with it",
 check("the sent message is remembered by id", B.conversations.knows(CHANNEL, 9101))
 check("the memory line carries no mention prefix",
       all("<@" not in m["content"] for m in remembered))
+own_line = B.ambient_buffer.recent(CHANNEL)[-1]
+check("the post is buffered as the bot's own", own_line.author_id == BOT_ID)
+check("the buffered post names the message it answered", own_line.reply_to == 10)
+check("the buffered post carries what was said", own_line.text == "what I said")
+
+# A post records what it answered, and that is what the next round reads back.
+fresh_memory()
+fresh_buffer()
+asyncio.run(B.post_ambient(Channel(), records[0], "first"))
+again = B.ambient_buffer.recent(CHANNEL)
+check("the next round sees the first message as answered",
+      A.prompting_record(again, 1, BOT_ID).message_id == 12)
 
 fresh_memory()
+fresh_buffer()
 posted = Channel()
-asyncio.run(B.post_ambient(posted, records, None, "untargeted"))
+asyncio.run(B.post_ambient(posted, records[-1], "untargeted"))
 check("an untargeted post is remembered too",
       B.conversations.history(CHANNEL)[-1]["content"] == "untargeted")
-check("a plain send is remembered by id", B.conversations.knows(CHANNEL, 9001))
+check("the post is remembered by id", B.conversations.knows(CHANNEL, 9101))
 
 fresh_memory()
-asyncio.run(B.post_ambient(Silenced(), records, None, "never arrived"))
+fresh_buffer()
+asyncio.run(B.post_ambient(Silenced(), records[0], "never arrived"))
 check("a post that never landed is not remembered", B.conversations.history(CHANNEL) == [])
+check("and is not buffered either", B.ambient_buffer.size(CHANNEL) == len(records))
 
 fresh_memory()
+fresh_buffer()
 B.conversations.remember(CHANNEL, "user", "alpha: hello", message_id=10)
-asyncio.run(B.post_ambient(Channel(), records, 1, "text"))
+asyncio.run(B.post_ambient(Channel(), records[0], "text"))
 check("a message already in memory isn't added twice",
       [m["content"] for m in B.conversations.history(CHANNEL)] == ["alpha: hello", "text"])
 
@@ -648,11 +709,17 @@ class Deleted(Channel):
                     types.SimpleNamespace(status=404, reason="Not Found"), "gone")
         return P()
 
+fresh_memory()
+fresh_buffer()
 gone = Deleted()
-asyncio.run(B.post_ambient(gone, records, 1, "text"))
+asyncio.run(B.post_ambient(gone, records[0], "text"))
 check("a deleted target degrades to a plain send", len(gone.sent) == 1)
+check("a plain send is silent", gone.sent[0][1].get("silent") is True)
+check("the plain send names who it is for", gone.sent[0][0].startswith("<@1> "))
+check("a plain send still records what it answered",
+      A.answered_ids(B.ambient_buffer.recent(CHANNEL), BOT_ID) == {10})
 
-asyncio.run(B.post_ambient(Silenced(), records, None, "text"))
+asyncio.run(B.post_ambient(Silenced(), records[0], "text"))
 check("a channel we can't post in doesn't raise", True)
 
 # --- a reply to an unprompted message continues it ---
@@ -679,7 +746,7 @@ B.mention_throttle = B.MentionThrottle(4)
 fresh_memory()
 
 channel = Channel()
-asyncio.run(B.post_ambient(channel, records, 1, "my unprompted remark"))
+asyncio.run(B.post_ambient(channel, records[0], "my unprompted remark"))
 ambient_id = 9101
 
 follow = Msg("what did you mean by that?", author_id=1, channel=channel, mid=800,
@@ -708,13 +775,8 @@ check("the unprompted message is the bot's own turn",
 B.answer_mention = _real
 
 # --- the full path ---
-def arm(mode="reply", verdict="REASON: worth it\nSCORE: 90\nTARGET: 1", reply="something useful"):
-    B.AMBIENT_MODE = mode
-    B.ambient_limits = A.AmbientLimits((CHANNEL,), 0)
-    B.ambient_interrupted.clear()
-    B.ambient_buffer = A.ChannelBuffer(12, 600)
-    for r in records:
-        B.ambient_buffer.add(CHANNEL, r, now=r.at)
+def serve(verdict, reply):
+    """The gate answers the first call, the reply model every one after it."""
     replies = [completion(verdict), completion(reply, 0.0004, "reply/model")]
     class Seq(FakeSession):
         def post(self, url, **kw):
@@ -722,6 +784,15 @@ def arm(mode="reply", verdict="REASON: worth it\nSCORE: 90\nTARGET: 1", reply="s
             return FakeResponse(replies[min(len(self.bodies) - 1, len(replies) - 1)])
     B.bot.session = Seq(None)
     return B.bot.session
+
+def arm(mode="reply", verdict="REASON: worth it\nSCORE: 90\nTARGET: 1", reply="something useful"):
+    B.AMBIENT_MODE = mode
+    B.ambient_limits = A.AmbientLimits((CHANNEL,), 0)
+    B.ambient_interrupted.clear()
+    B.ambient_buffer = A.ChannelBuffer(12, 600)
+    for r in records:
+        B.ambient_buffer.add(CHANNEL, r, now=r.at)
+    return serve(verdict, reply)
 
 channel = Channel()
 session = arm()
@@ -738,19 +809,48 @@ check("the persona is still in the reply context",
       session.bodies[1]["messages"][0]["content"].startswith(B.AGENT_CONTEXT[:40]))
 check("typing shows for the reply only", channel.typed == 1)
 
-# A target that has had its answer goes; the score stands and it still speaks.
+# The gate pointing at a message it has answered is a cue to say nothing.
 answered = [rec(author="alpha", text="where is this from", mid=20, at=NOW),
             rec(author="wherefrom", author_id=BOT_ID, is_bot=True, text="here",
                 mid=21, at=NOW + 1, reply_to=20),
             rec(author="bravo", text="thanks", mid=22, at=NOW + 2)]
 channel = Channel()
 _records, records = records, answered
-arm(verdict="REASON: worth it\nSCORE: 90\nTARGET: 1")
-B.bot._connection.user = types.SimpleNamespace(id=BOT_ID, bot=True)
+session = arm(verdict="REASON: worth it\nSCORE: 90\nTARGET: 1")
+B.bot._connection.user = types.SimpleNamespace(id=BOT_ID, bot=True,
+                                              display_name="wherefrom")
 asyncio.run(B.run_ambient(channel))
-check("a target the bot already answered posts plainly, not as a reply",
-      len(channel.sent) == 1 and channel.replied == [])
+check("a target the bot already answered posts nothing",
+      channel.sent == [] and channel.replied == [])
+check("and costs no reply call", len(session.bodies) == 1)
 records = _records
+
+# Two rounds over one buffer, which is how the same message was answered twice.
+channel = Channel()
+arm(verdict="REASON: unanswered\nSCORE: 90\nTARGET: 3")
+asyncio.run(B.run_ambient(channel))
+check("round one replies to the message the gate picked",
+      [r[0] for r in channel.replied] == [12])
+B.ambient_buffer.add(CHANNEL, rec(author="bravo", text="something else entirely",
+                                  mid=14, at=NOW + 4), now=NOW + 4)
+B.ambient_limits = A.AmbientLimits((CHANNEL,), 0)
+session = serve("REASON: the same one\nSCORE: 95\nTARGET: 3", "again")
+asyncio.run(B.run_ambient(channel))
+check("round two says nothing more about it",
+      [r[0] for r in channel.replied] == [12] and channel.sent == [])
+check("and pays for the gate alone", len(session.bodies) == 1)
+
+# Every message in the window answered: there is nobody left to reply to.
+channel = Channel()
+arm(verdict="REASON: worth it\nSCORE: 90\nTARGET: none")
+for r in records:
+    B.ambient_buffer.add(CHANNEL, A.own_record(
+        "answered", name="wherefrom", bot_id=BOT_ID, message_id=r.message_id + 100,
+        answered=r.message_id, at=NOW + 5))
+session = serve("REASON: worth it\nSCORE: 90\nTARGET: none", "unreachable")
+asyncio.run(B.run_ambient(channel))
+check("nothing unanswered posts nothing", channel.sent == [] and channel.replied == [])
+check("and costs no reply call either", len(session.bodies) == 1)
 
 channel = Channel()
 arm(verdict="REASON: nothing to add\nSCORE: 10\nTARGET: none")
@@ -839,19 +939,26 @@ check("an unreadable message names its refusal",
       B.ambient_eligible(Msg("", attachments=[mov]), B.to_record(Msg("", attachments=[mov])))
       == "nothing in it I can read")
 
-# --- addressee ---
+# --- which message a post attaches to ---
 BOT = 99
-convo2 = [rec("alpha", 1, "first"), rec("bravo", 2, "second"), rec("me", BOT, "mine", is_bot=True)]
-check("the judge's target is the addressee", A.addressee(convo2, 1, BOT) == 1)
-check("no target falls back to the last human", A.addressee(convo2, None, BOT) == 2)
-check("the bot never addresses itself", A.addressee(convo2, 3, BOT) == 2)
-check("an out-of-range target falls back", A.addressee(convo2, 99, BOT) == 2)
-check("nobody to address is None", A.addressee([], None, BOT) is None)
-# Another bot is transcript, so it is never who the reply is addressed to.
-check("a targeted other bot is not addressed",
-      A.addressee([rec("alpha", 1, "hi"), rec("elsebot", 8, "beep", is_bot=True)], 2, BOT) == 1)
-check("a channel of only bots has no addressee",
-      A.addressee([rec("me", BOT, "mine", is_bot=True)], None, BOT) is None)
+convo2 = [rec("alpha", 1, "first", mid=1), rec("bravo", 2, "second", mid=2),
+          rec("me", BOT, "mine", mid=3, is_bot=True)]
+
+def attaches(records, target):
+    chosen = A.prompting_record(records, target, BOT)
+    return chosen.author_id if chosen is not None else None
+
+check("the judge's target is what it attaches to", attaches(convo2, 1) == 1)
+check("no target falls back to the last human", attaches(convo2, None) == 2)
+check("the bot never attaches to itself", attaches(convo2, 3) == 2)
+check("an out-of-range target falls back", attaches(convo2, 99) == 2)
+check("nobody to answer is None", attaches([], None) is None)
+# Another bot is transcript, so it is never what a post attaches to.
+check("a targeted other bot is skipped",
+      attaches([rec("alpha", 1, "hi", mid=1),
+                rec("elsebot", 8, "beep", mid=2, is_bot=True)], 2) == 1)
+check("a channel of only bots attaches to nothing",
+      attaches([rec("me", BOT, "mine", mid=1, is_bot=True)], None) is None)
 
 # --- unanswerable messages never buy a gate call ---
 check("a bare link is not readable", not A.is_readable(rec(text="https://example.com/a")))

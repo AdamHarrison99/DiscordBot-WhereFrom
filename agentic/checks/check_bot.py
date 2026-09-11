@@ -21,7 +21,8 @@ def check(label, cond):
         print(f"  FAIL: {label}")
 
 BOT_ID = 4242
-B.bot._connection.user = types.SimpleNamespace(id=BOT_ID, bot=True)
+B.bot._connection.user = types.SimpleNamespace(id=BOT_ID, bot=True,
+                                              display_name="wherefrom")
 
 
 class Msg:

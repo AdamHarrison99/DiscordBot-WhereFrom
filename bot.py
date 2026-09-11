@@ -100,7 +100,6 @@ from ambient import (
     ReplyPrompts,
     MAX_AUTHOR_CHARS,
     MessageRecord,
-    addressee,
     audio_for_reply,
     build_reply_history,
     carries_unreadable,
@@ -111,6 +110,7 @@ from ambient import (
     judge,
     load_judge_prompts,
     load_reply_prompts,
+    own_record,
     prompting_record,
     resolve_mode,
     said,
@@ -1685,9 +1685,16 @@ async def run_ambient(channel: discord.abc.Messageable) -> None:
         return
 
     target = usable_target(records, verdict.target, bot.user.id if bot.user else None)
+    # Redirecting to some other message is how the same one got answered twice.
     if verdict.target is not None and target is None:
-        log.info("Ambient: dropped target %d in %s, already answered or its own",
-                 verdict.target, channel_id)
+        log.info("Ambient: quiet in %s - target %d is already answered or its own",
+                 channel_id, verdict.target)
+        return
+
+    prompted = prompting_record(records, target, bot.user.id if bot.user else 0)
+    if prompted is None:
+        log.info("Ambient: quiet in %s - nothing here is still unanswered", channel_id)
+        return
 
     text, cost, model = await compose_ambient(channel, records, target)
     if not text:
@@ -1710,7 +1717,7 @@ async def run_ambient(channel: discord.abc.Messageable) -> None:
              verb, channel_id, cost, model or "?", scrub(text, 400))
     if AMBIENT_MODE != "reply":
         return
-    await post_ambient(channel, records, target, text)
+    await post_ambient(channel, prompted, text)
 
 
 async def compose_ambient(
@@ -1752,58 +1759,57 @@ async def compose_ambient(
 
 async def post_ambient(
     channel: discord.abc.Messageable,
-    records: list[MessageRecord],
-    target: int | None,
+    prompted: MessageRecord,
     text: str,
 ) -> None:
     """Silent every time - an unprompted message should never buzz a phone - and
-    referenced only when the judge points further up than the newest message."""
-    referenced = None
-    if target is not None and 1 <= target <= len(records):
-        chosen = records[target - 1]
-        # The newest of what was judged, not of the buffer now.
-        if chosen.message_id != records[-1].message_id:
-            referenced = channel.get_partial_message(chosen.message_id)
-
-    if referenced is not None:
-        try:
-            # mention_author=False is load-bearing: the client sets replied_user=True.
-            sent = await referenced.reply(text, mention_author=False, silent=True)
-            remember_ambient(channel.id, records, target, text, sent)
-            return
-        except discord.HTTPException as exc:
-            log.info("Ambient: target message is gone (%s), sending plainly", exc)
+    attached to the message it answers, which is what says it has been answered."""
+    referenced = channel.get_partial_message(prompted.message_id)
+    try:
+        # mention_author=False is load-bearing: the client sets replied_user=True.
+        sent = await referenced.reply(text, mention_author=False, silent=True)
+        remember_ambient(channel.id, prompted, text, sent)
+        return
+    except discord.HTTPException as exc:
+        log.info("Ambient: can't reply to that message (%s), sending plainly", exc)
 
     # No reply header here, so the mention is the only cue to who it is for.
-    who = addressee(records, target, bot.user.id if bot.user else 0)
-    body = f"<@{who}> {text}"[:DISCORD_MESSAGE_LIMIT] if who is not None else text
+    body = f"<@{prompted.author_id}> {text}"[:DISCORD_MESSAGE_LIMIT]
 
     try:
         sent = await channel.send(body, silent=True)
     except discord.HTTPException as exc:
         log.warning("Couldn't post an ambient reply in %s: %s", channel.id, exc)
         return
-    remember_ambient(channel.id, records, target, text, sent)
+    remember_ambient(channel.id, prompted, text, sent)
 
 
 def remember_ambient(
     channel_id: int,
-    records: list[MessageRecord],
-    target: int | None,
+    prompted: MessageRecord,
     text: str,
     sent: discord.Message | None,
 ) -> None:
-    """Puts an ambient exchange in the channel's memory, as composed, not as sent."""
-    prompted = prompting_record(records, target, bot.user.id if bot.user else 0)
-    if prompted is not None and not conversations.knows(channel_id, prompted.message_id):
+    """Puts an ambient exchange in both memories, as composed, not as sent."""
+    if not conversations.knows(channel_id, prompted.message_id):
         conversations.remember(
             channel_id,
             "user",
             f"{flatten(prompted.author, MAX_AUTHOR_CHARS)}: {said(prompted)}",
             message_id=prompted.message_id,
         )
-    conversations.remember(channel_id, "assistant", text,
-                           message_id=getattr(sent, "id", None))
+    sent_id = getattr(sent, "id", None)
+    conversations.remember(channel_id, "assistant", text, message_id=sent_id)
+    if sent_id is None:
+        return
+    # The echo of a plain send carries no reply header to say what it answered.
+    ambient_buffer.add(channel_id, own_record(
+        text,
+        name=bot.user.display_name if bot.user else "",
+        bot_id=bot.user.id if bot.user else 0,
+        message_id=sent_id,
+        answered=prompted.message_id,
+    ))
 
 
 @bot.event

@@ -101,7 +101,15 @@ class ChannelBuffer:
             return
         now = time.monotonic() if now is None else now
         self._expire(key, now)
-        self._log.setdefault(key, deque(maxlen=self.max_messages)).append(record)
+        entries = self._log.setdefault(key, deque(maxlen=self.max_messages))
+        for index, entry in enumerate(entries):
+            if entry.message_id == record.message_id:
+                # The bot's own post is stored as it lands, and discord echoes it
+                # back with no reply header on it: the fuller record wins.
+                if entry.reply_to is None and record.reply_to is not None:
+                    entries[index] = record
+                return
+        entries.append(record)
 
     def recent(self, key: int, limit: int | None = None, now: float | None = None) -> list[MessageRecord]:
         now = time.monotonic() if now is None else now
@@ -298,6 +306,29 @@ def parse_verdict(text: str, transcript_len: int = 0) -> Verdict:
     return Verdict(score, target, reason)
 
 
+def own_record(
+    text: str,
+    *,
+    name: str,
+    bot_id: int,
+    message_id: int,
+    answered: int | None,
+    at: float | None = None,
+) -> MessageRecord:
+    """The bot's own post, built where it is sent: what it answered survives
+    a send with no reply header for discord to carry it in."""
+    return MessageRecord(
+        author=name,
+        author_id=bot_id,
+        is_bot=True,
+        text=text,
+        image_urls=(),
+        message_id=message_id,
+        at=time.monotonic() if at is None else at,
+        reply_to=answered,
+    )
+
+
 def answered_ids(records: Sequence[MessageRecord], bot_id: int | None) -> set[int]:
     """Messages the bot has already replied to. Its own reply is the record of
     that, so a second pass at the same message is visible without extra state."""
@@ -386,21 +417,20 @@ def prompting_record(
     records: Sequence[MessageRecord], target: int | None, bot_id: int
 ) -> MessageRecord | None:
     """The message a reply is for: the judge's target, else the last human to
-    speak. Neither the bot nor another bot is someone to answer."""
+    speak. Never a bot's, and never one the bot has already answered."""
+    answered = answered_ids(records, bot_id)
+
+    def open_question(record: MessageRecord) -> bool:
+        return (record.author_id != bot_id and not record.is_bot
+                and record.message_id not in answered)
+
     if target is not None and 1 <= target <= len(records):
-        chosen = records[target - 1]
-        if chosen.author_id != bot_id and not chosen.is_bot:
-            return chosen
+        if open_question(records[target - 1]):
+            return records[target - 1]
     for record in reversed(records):
-        if record.author_id != bot_id and not record.is_bot:
+        if open_question(record):
             return record
     return None
-
-
-def addressee(records: Sequence[MessageRecord], target: int | None, bot_id: int) -> int | None:
-    """Who the reply is for. An id, not a mention - formatting one is discord's."""
-    chosen = prompting_record(records, target, bot_id)
-    return chosen.author_id if chosen is not None else None
 
 
 def audio_for_reply(

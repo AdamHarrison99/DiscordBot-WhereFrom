@@ -164,7 +164,8 @@ async def probe(model, trials, tap):
 
 
 async def main(args):
-    B.bot._connection.user = types.SimpleNamespace(id=BOT_ID, bot=True)
+    B.bot._connection.user = types.SimpleNamespace(id=BOT_ID, bot=True,
+                                                  display_name="wherefrom")
     B.AMBIENT_ENABLED = True
     B.AMBIENT_CHANNELS = (CHANNEL,)
     B.AMBIENT_STRICT_CONTENT = False
