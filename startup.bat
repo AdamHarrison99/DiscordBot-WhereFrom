@@ -2,7 +2,10 @@
 setlocal
 cd /d "%~dp0"
 
-set "VPY=.venv\Scripts\python.exe"
+REM A synced folder can hold one venv per machine: venv-<computer name> wins over .venv.
+set "VENV=.venv"
+if exist "venv-%COMPUTERNAME%\Scripts\python.exe" set "VENV=venv-%COMPUTERNAME%"
+set "VPY=%VENV%\Scripts\python.exe"
 set "PIPQUIET=--quiet"
 
 REM startup.bat -v  /  --verbose  -> debug logging + unmuted pip output
@@ -26,14 +29,14 @@ if not exist ".env" (
 
 if not exist "%VPY%" (
     echo Virtual environment not found - creating it...
-    python -m venv .venv
+    python -m venv "%VENV%"
 )
 
 REM Some Python installs (notably the Microsoft Store build) fail during
 REM ensurepip and leave no interpreter behind. Retry without bundled pip.
 if not exist "%VPY%" (
     echo Standard venv creation failed - retrying without bundled pip...
-    python -m venv --without-pip .venv
+    python -m venv --without-pip "%VENV%"
 )
 
 if not exist "%VPY%" (

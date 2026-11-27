@@ -2,6 +2,7 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+venv-*/
 .env
 # The live chat-agent system prompt. agent_context.example.md is the committed
 # template; the real one is local so it can be tuned without a commit.

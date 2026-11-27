@@ -1,7 +1,13 @@
 # Plan: answer @-mentions with a free OpenRouter model
 
+> **Superseded passages.** Free-only routing, the zero-cost guarantee and the stateless
+> design no longer hold; each is marked below. In short: the "47 checks" count (see Status
+> in `agentic/CLAUDE.md` for current counts), `OPENROUTER_MODEL` "must be free; validated
+> at startup", "cost must be structurally zero" and the zero-cost assertion, Railway as
+> the host, and "staying stateless" (conversation memory exists).
+
 **Status: implemented.** `chat_agent.py` plus the `bot.py` wiring, verified offline (47
-checks). Kept as the design record — the rationale below still explains why the code looks
+checks, since superseded: 150 for `chat_agent` alone). Kept as the design record — the rationale below still explains why the code looks
 the way it does.
 
 Two things landed beyond the original plan: **vision** (images attached to the mentioning
@@ -17,7 +23,8 @@ reachable — see below. Verified live end-to-end: text $0.000080, image $0.0008
 by a free model on OpenRouter. It answers basic questions and explains its own commands. It
 does **not** gain the ability to run searches from a mention.
 
-Cost must be structurally zero, not merely intended to be zero.
+Cost must be structurally zero, not merely intended to be zero. *(Superseded: mention
+replies are now paid, by decision.)*
 
 ## Routing: why this ended up on `openrouter/auto`
 
@@ -49,7 +56,7 @@ Two findings worth keeping:
 | --- | --- | --- |
 | `OPENROUTER_API_KEY` | *(unset)* | Unset ⇒ feature entirely off; mentions behave as today |
 | `AGENT_CONTEXT_FILE` | `agent_context.md` | System prompt file, relative to `bot.py` unless absolute |
-| `OPENROUTER_MODEL` | `openrouter/free` | Must be free; validated at startup |
+| `OPENROUTER_MODEL` | `openrouter/free` | Must be free; validated at startup *(superseded: no such validation)* |
 | `OPENROUTER_MAX_TOKENS` | `300` | Reply cap |
 | `MENTION_RATE_LIMIT_PER_MINUTE` | `4` | Per-user throttle |
 
@@ -120,7 +127,8 @@ be unreachable given the guards — if it ever fires, one of them has a hole, so
 
 On success, assert the response's `usage.cost` is zero (or absent) and log the `model` field
 — that's which free model actually answered, and it's the only way to notice the guards
-failing. Cheap insurance.
+failing. Cheap insurance. *(Superseded: the zero-cost assertion was dropped with the
+free-only guards.)*
 
 ## Wiring into `bot.py`
 
@@ -153,7 +161,7 @@ chat handler sees it — `process_commands` runs after, so it should be fine, bu
 ### Throttling
 
 An in-memory `dict[user_id, deque[timestamp]]`, sliding one-minute window. Prune on access
-so it can't grow unboundedly. Local state is fine here — it's per-process and Railway wiping
+so it can't grow unboundedly. Local state is fine here — it's per-process and Railway wiping *(superseded: Railway is no longer the host)*
 it on restart is harmless, unlike a cache that would need persistence.
 
 Over the limit: react to the message rather than replying. A reply costs a message and
@@ -205,7 +213,7 @@ on tests means the feature looks broken in Discord for the rest of the day.
 ## Open questions
 
 1. **Conversation memory?** Still stateless: one mention, one reply, no history. Threads
-   would be nicer but multiply token use against a 50/day cap. Staying stateless.
+   would be nicer but multiply token use against a 50/day cap. Staying stateless. *(Superseded: per-channel conversation memory was built.)*
 2. ~~**`/reloadcontext`**~~ — built, then removed (2026-08-10). The context file is
    read at startup only; a personality edit needs a restart. `/forget` clears memory.
 3. ~~**Should the bot see attached images?**~~ — yes, built. Up to `MAX_IMAGES` (4) image

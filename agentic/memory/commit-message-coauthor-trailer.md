@@ -9,7 +9,10 @@ metadata:
 Every commit message written here ends with the co-author trailer, on its own line after
 a blank line:
 
-    Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+    Co-Authored-By: <model name> <noreply@anthropic.com>
+
+Use the exact co-author trailer line the session's attribution reminder gives; do not
+hardcode a model name from memory.
 
 **Why:** the message is pasted and committed as given, so a trailer left off the draft is
 a trailer missing from history. It has been missed that way before, and the commit is

@@ -7,9 +7,6 @@ pointer. An idea that ships loses its entry altogether.
 
 ---
 
-## Ambient replies — speak without being @-mentioned
+## Image generation — on-demand images and expressive emoji-like reactions
 
-**Status: BUILT** (2026-08-22). See `plans/AMBIENT_REPLIES_PLAN_(DONE).md` and the `AMBIENT_`
-block in `.env.example`. Off by default, per-channel opt-in.
-
-Entry kept only until the live run settles the threshold; delete it then, per the note above.
+**Status: NONE** (2026-11-16). No work has been done, no specs have been generated.

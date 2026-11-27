@@ -1701,7 +1701,8 @@ async def run_ambient(channel: discord.abc.Messageable) -> None:
         log.info("Ambient: nothing to say in %s after all", channel_id)
         return
 
-    if ambient_interrupted.get(channel_id, 0.0) > started:
+    # >= since Windows monotonic ticks at ~15ms before Python 3.13; a tie is a mention mid-flight.
+    if ambient_interrupted.get(channel_id, 0.0) >= started:
         log.info("Ambient: dropped in %s, mentioned while thinking", channel_id)
         return
     moved = count_newer(ambient_buffer.recent(channel_id), seen_id)

@@ -21,18 +21,25 @@ if [ ! -f .env ]; then
     exit 1
 fi
 
+# A synced folder can hold one venv per machine: venv-<computer name> wins over .venv.
+VENV=".venv"
+MACHINE_VENV="venv-${COMPUTERNAME:-$(hostname)}"
+if [ -x "$MACHINE_VENV/Scripts/python.exe" ] || [ -x "$MACHINE_VENV/bin/python" ]; then
+    VENV="$MACHINE_VENV"
+fi
+
 # Windows venvs use Scripts/, POSIX venvs use bin/.
-if [ -x ".venv/Scripts/python.exe" ]; then
-    PYTHON=".venv/Scripts/python.exe"
-elif [ -x ".venv/bin/python" ]; then
-    PYTHON=".venv/bin/python"
+if [ -x "$VENV/Scripts/python.exe" ]; then
+    PYTHON="$VENV/Scripts/python.exe"
+elif [ -x "$VENV/bin/python" ]; then
+    PYTHON="$VENV/bin/python"
 else
     echo "Virtual environment not found - creating it..."
-    python3 -m venv .venv 2>/dev/null || python -m venv .venv
-    if [ -x ".venv/Scripts/python.exe" ]; then
-        PYTHON=".venv/Scripts/python.exe"
+    python3 -m venv "$VENV" 2>/dev/null || python -m venv "$VENV"
+    if [ -x "$VENV/Scripts/python.exe" ]; then
+        PYTHON="$VENV/Scripts/python.exe"
     else
-        PYTHON=".venv/bin/python"
+        PYTHON="$VENV/bin/python"
     fi
     echo "Installing dependencies..."
     "$PYTHON" -m pip install $PIP_QUIET --upgrade pip

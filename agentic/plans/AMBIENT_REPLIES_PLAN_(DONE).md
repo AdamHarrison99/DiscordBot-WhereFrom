@@ -1,7 +1,7 @@
 # Plan: ambient replies — speak without being @-mentioned
 
-**Status: BUILT** (2026-08-22), offline-verified only — never run against real Discord or a
-real gate model. `ambient.py`, its `bot.py` wiring and `agentic/checks/check_ambient.py`.
+**Status: BUILT** (2026-08-22), offline-verified at the time; it has since run live against
+real Discord and a real gate model (see Status in `agentic/CLAUDE.md`). `ambient.py`, its `bot.py` wiring and `agentic/checks/check_ambient.py`.
 Where the build departed from this document, the last section says so; everything else
 landed as written.
 
@@ -268,7 +268,7 @@ see that it already spoke.
 
 **The persona does not go in here.** `agent_context.md` is ~6KB; sending it to a cheap model
 on every gate is most of the gate's cost, and the gate decides *whether*, not *what*. Only
-the reply needs the voice. `AMBIENT_SELF_SUMMARY` is one line ("a Discord bot that finds
+the reply needs the voice. (Superseded: `AMBIENT_SELF_SUMMARY` is gone.) It was one line ("a Discord bot that finds
 where images come from and answers questions"), defaulting to a constant.
 
 ### `parse_verdict(text) -> Verdict`
@@ -348,7 +348,7 @@ Added to `.env.example` with a prose block in the existing style.
 | `AMBIENT_COOLDOWN_SECONDS` | `120` | Minimum gap between ambient replies in one channel |
 | `AMBIENT_BUFFER_MESSAGES` | `12` | Transcript length handed to the judge |
 | `AMBIENT_STALE_MESSAGES` | `3` | New messages during generation that abort the post |
-| `AMBIENT_SELF_SUMMARY` | *(constant)* | One line telling the judge what the bot is |
+| ~~`AMBIENT_SELF_SUMMARY`~~ | *(removed)* | Was one line telling the judge what the bot is; now written into `judge_template.md` |
 
 All read through the existing `env_str` / `env_int` / `env_flag` helpers, which treat a
 blank `KEY=` as unset.
@@ -368,7 +368,8 @@ worth being honest about:
   channel rather than per user.
 - **OpenRouter dollars are the one genuinely shared pool, and nothing caps them today** —
   not for mentions either. Ambient adds a second uncapped spender to it. The per-hour
-  ceiling bounds the reply spend; the judge spend is bounded only by traffic. On one
+  ceiling (removed: `AMBIENT_MAX_PER_HOUR` is gone, the cooldown now bounds it) bounds
+  the reply spend; the judge spend is bounded only by traffic. On one
   private server at cheap-model prices that is cents a month, which is why this is a note
   rather than a blocker. A global daily dollar cap would be the fix if it ever matters, and
   it should cover mentions too rather than being an ambient-only budget.
@@ -495,7 +496,8 @@ persona absent from the gate prompt.
 ## Build order
 
 1. **Confirm the Message Content intent is actually enabled in the Developer Portal.**
-   Blocks everything else. The token has never connected, so this is unproven. Ambient
+   Blocks everything else. (The token has since connected and the ambient path has run
+   live — see Status in `agentic/CLAUDE.md`.) Ambient
    reading requires the privileged intent; mentions work without it. Without it discord.py
    fails at login with `PrivilegedIntentsRequired` — loud, not silent.
 2. Buffer, limits, debounce, ordering. No network at all; fully covered by `check_ambient.py`.
@@ -563,8 +565,8 @@ Recorded because the rest of this document describes the design, not the diff.
   documents are marked in the transcript so the model can say it can't open them, and a
   message carrying nothing else never buys a gate call (`is_readable`). The judge prompt
   and the persona both got a line saying so.
-- **The reply prompt states that nobody asked.** `AMBIENT_CONTEXT_NOTE` is prepended to
-  the persona for ambient replies only. Without it the model reads the transcript as a
+- **The reply prompt states that nobody asked.** `AMBIENT_CONTEXT_NOTE` (since replaced by
+  `reply_template.md`) was prepended to the persona for ambient replies only. Without it the model reads the transcript as a
   question put to it and answers like a summoned assistant.
 - **`judge()` returns a `Judgement`, not a `Verdict`** — the verdict plus the cost and the
   routed model, so `bot.py` can log the spend where the logger lives.

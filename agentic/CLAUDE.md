@@ -392,12 +392,10 @@ behind it, not the runner itself.
   returned a raw function-call JSON blob the same way. There is no `tool_calls` field to
   parse; it is content, and `answer_mention` would post it verbatim. Seen on every trial for
   3.1-flash-lite, occasionally on the others.
-- **A model that passes every capability probe can still be unusable on tone.**
-  `thinkingmachines/inkling-small` handles audio, vision and tool calls cleanly at close to
-  the cheapest tier, and worked slurs into most of its replies under the same persona that
-  the Gemini models answer politely on — including replies to a plain colour-swatch image.
-  Capability probes measure capability; read what a candidate actually says before shipping
-  it to a channel with people in it.
+- **Models differ a lot in how hard they lean into the persona, and that is not a defect.**
+  `thinkingmachines/inkling-small` and `google/gemma-4-26b-a4b-it` both play its crude edge
+  much harder than the Gemini models did. The edge is intended
+  (`memory/persona-tone-is-intended.md`), so pick on capability and price, not on tone.
 - **`audio_tokens` is not a universal signal.** Gemini itemises it, `xiaomi/mimo-v2.5` and
   `thinkingmachines/inkling-small` report 0 while transcribing the clip correctly. Absence
   proves nothing about whether the audio arrived.
@@ -458,7 +456,9 @@ behind it, not the runner itself.
 - **Checks live in `agentic/checks/`** — see its README. No pytest; plain scripts that
   print `N passed, M failed`. Run them from the repo root with the venv python and no
   arguments. Add to them rather than writing throwaway scripts elsewhere.
-- Local venv at `.venv` (gitignored), discord.py 2.7.1.
+- Local venv at `.venv` (gitignored), discord.py 2.7.1. The folder is synced between
+  machines, so one may have its own `venv-<computer name>` instead; the startup scripts
+  prefer it, and the checks run under whichever venv that machine has.
 
 ## Conventions
 
@@ -490,20 +490,40 @@ behind it, not the runner itself.
 
 ## Finishing a change
 
-Sequence is **change → verify → lint comments → changelog → audit → PII sweep → commit
-message**. Never reorder it: the audit can move the diff, and a message written before it
-describes work that no longer matches.
+! **Audit findings and fixes.** The audit (step 3) and PII sweep (step 4) find and report;
+they do not fix on their own:
+
+- Present findings as a **numbered list, highest → lowest priority**, each labelled **High**
+  (security, data loss, broken) / **Medium** (wrong in some cases, real risk) / **Low** (minor,
+  style, convention) / **Info** (observation, may need no change), with location, what's wrong
+  and a suggested fix.
+- **Stop and wait for the user to name the numbers to fix.** Apply exactly those (the suggested
+  fix unless they change it), then **verify each**: re-run the check that found it or add one,
+  then the step 1 checks and harnesses. Report each number fixed and verified, or why not.
+  Then re-run steps 2 (lint comments), 3 (audit) and 4 (PII sweep) over the fix edits, before
+  step 5 (commit message).
+- **A fix that changes a persona or prompt file, the README, or other text the user wrote is
+  listed, not applied,** unless the user names it (see [[never-revert-a-users-edit]]).
+- **"Audit + fix + verify" asked, or autonomous mode → no wait:** apply every suggested fix,
+  verify each, report the numbered list with each outcome. Still not permission to commit
+  ([[confirm-before-git-write]]).
+
+Sequence is **change → verify → lint comments → audit → PII sweep → commit message**. Never
+reorder it: the audit can move the diff, and a message written before it describes work that
+no longer matches.
 
 1. **Verify.** Syntax-check what was touched (`node --check`, `bash -n`). Run the
-   harnesses in `agentic/tools/` that cover the area. Where a mechanism is new and
+   check scripts in `agentic/checks/` that cover the area (see its README). The
+   `live_*` scripts there and the `probe_*` scripts in `agentic/tools/` spend real
+   money, so run them only with the user's OK. Where a mechanism is new and
    cheap to exercise, prove it in isolation rather than asserting it works — a
-   throwaway script in the scratchpad beats a claim in the changelog.
-2. **Lint comments.** `node agentic/tools/check-comments.mjs`. Must be clean. Then read
-   every comment the diff touches by hand: the script catches wording and run length,
-   ¬ whether a comment states *why* or has gone stale. It `SKIP`s `agentic/` wholesale,
-   so nothing under it is machine checked at all.
-3. **Changelog.** Update *both* files per **The two changelogs** below.
-4. **Audit.** Re-read the diff for errors, against each of:
+   throwaway script in the scratchpad beats a claim in a commit message.
+2. **Lint comments.** `node agentic/tools/check-comments.mjs .` — bare, it only checks
+   lines changed since the base, so give it a path to audit the tree. Must be clean. It
+   scans `.py`, `.mjs`, `.js`, `.ts`, `.cs` and `.ps1` and never `.md`, so docs are not
+   machine checked. Then read every comment the diff touches by hand: the script catches
+   wording and run length, not whether a comment states *why* or has gone stale.
+3. **Audit.** Re-read the diff for errors, against each of:
 
    - Security: injection, path traversal, unsafe deserialization, OWASP top 10.
    - Efficiency: N+1, unnecessary allocations, redundant I/O, blocking async calls.
@@ -513,25 +533,13 @@ describes work that no longer matches.
    - Process spawning: ¬ shell command strings; every child has a timeout and a
      kill-the-tree path; ¬ unbounded fan-out.
 
-   Then check the changelogs against the tree — every path in a `**Files:**` line must
-   exist, every named function must still be there, every number must match the code.
-   Re-run the harnesses; a count quoted in an entry is a claim like any other.
-
-   ! **Then audit the changelogs for scope**, every time. Hold every *sentence* the diff
-   adds against what `release` has: `git show release:<path>`, or
-   `git log release..HEAD -- <path>` for the round that introduced it. Text describing a
-   fix to work this branch already shipped is deleted, not moved — not as an entry, not
-   as a bullet, not as a sentence inside the entry that owns the feature. Ask of each
-   added sentence: *would a reader coming from `release` see this as a difference?* If
-   the only thing it describes is the branch's own before-and-after, cut it. A round of
-   work on a branch feature most often means **no changelog edit at all**, in either
-   file. This is the check that catches a diff drifting into a work log.
-5. **PII sweep.** Its own step, run after the audit has settled the diff — never folded
+   Then re-run the checks; a count quoted in a doc is a claim like any other.
+4. **PII sweep.** Its own step, run after the audit has settled the diff — never folded
    into the audit and never skipped, including for docs-only changes. **The repo is
    public and anything committed stays published**, and `agentic/` ships inside it, so
-   every file there is world-readable at the next release. Sweep the whole tracked tree,
+   every file there is world-readable once pushed. Sweep the whole tracked tree,
    ¬ only the diff, and read *everything* the commit touches, not just code: comments,
-   both changelogs, `agentic/` docs, memories, tool scripts, test fixtures, and the
+   `agentic/` docs, memories, tool scripts, test fixtures, and the
    commit message itself. Remove or rewrite generic:
 
    - **Personal identifiers** — account names, usernames, real names, email addresses,
@@ -539,23 +547,24 @@ describes work that no longer matches.
    - **Unique system references** — host paths, home paths, IPs, hostnames, UNC and
      share names, port numbers tied to this install, drive letters, device and OS
      details, machine names.
-   - **Anything sourced from a gitignored location** — `/data` and `third-party/` are
-     invisible to git but *not* invisible to a copy-paste: character or chat names,
-     folder and chat IDs, preset names, persona names, prompt or message text,
-     connection profile names, secrets and API keys, and third-party subtitle or video
-     content — including as a test fixture.
+   - **Anything sourced from a gitignored location** — `.env`, `agent_context.md`,
+     `judge_template.md`, `reply_template.md` and the `*.log` files are invisible to git
+     but *not* invisible to a copy-paste: keys and tokens, server, channel and user IDs,
+     persona and prompt text, and anything the bot logged or said in a real channel —
+     including as a test fixture.
 
    ! Scripts and harnesses resolve the repo root from their own location — never
-   hardcode a host path into one, and never use real `/data` content as a fixture.
+   hardcode a host path into one, and never use real log or chat content as a fixture.
    ! **The commit is the moment this becomes irreversible** — git history keeps what a
    later commit deletes, so the sweep belongs *before* it, ¬ after someone notices. A
    grep for the obvious markers is a starting point, not the sweep — it cannot catch a
    paraphrased chat or a name that reads as ordinary prose. Full rule:
-   `agentic/memory/feedback_no-pii-in-repo.md`.
-6. **Commit message.** Provide it; **do not commit.** The user commits by hand after
+   `agentic/memory/wherefrom-project.md`.
+5. **Commit message.** Provide it; **do not commit.** The user commits by hand after
    testing.
 
 **The commit message describes the diff and nothing else.**
+
 ## Status
 
 **Search path verified live** (2026-08-03): `perform_search` returns a correctly formatted
@@ -576,7 +585,7 @@ the debounce and its deadline, verdict parsing, reply shaping, the gate prompt f
 mid-flight aborts. The gate itself has now been run against real models through the real
 `run_ambient` — `agentic/tools/probe_gate.py`, eight transcripts with known answers — and
 `mistralai/mistral-nemo` separates them by 20 points on the current template, which puts
-`AMBIENT_THRESHOLD=50` in the middle of the gap rather than on a guess. The *reply* half
+`AMBIENT_THRESHOLD=50` (set in `.env`; the code default is 70) in the middle of the gap rather than on a guess. The *reply* half
 has now posted in a real channel (2026-09-11), which is how the double-answer above was
 found; the one-post-per-message rule that came out of it is offline-verified only.
 
