@@ -47,10 +47,15 @@ function isSource(path) {
   return dot !== -1 && SOURCE_EXT.has(path.slice(dot));
 }
 
+// Per-machine virtual environments are named venv-<computer> or .venv-<computer>.
+function isExcludedDir(name) {
+  return EXCLUDED_DIRS.has(name) || name.startsWith('venv-') || name.startsWith('.venv-');
+}
+
 function walk(dir, out = []) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (entry.isDirectory()) {
-      if (!EXCLUDED_DIRS.has(entry.name)) walk(join(dir, entry.name), out);
+      if (!isExcludedDir(entry.name)) walk(join(dir, entry.name), out);
     } else if (isSource(entry.name)) {
       out.push(join(dir, entry.name));
     }

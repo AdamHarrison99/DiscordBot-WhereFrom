@@ -20,6 +20,12 @@ def check(label, cond):
         fail += 1
         print(f"  FAIL: {label}")
 
+def img_part(url): return {"type": "image_url", "image_url": {"url": url}}
+def text_part(text): return {"type": "text", "text": text}
+def text_of(turn):
+    c = turn["content"]
+    return c if isinstance(c, str) else "".join(p["text"] for p in c if p["type"] == "text")
+
 BOT_ID = 4242
 B.bot._connection.user = types.SimpleNamespace(id=BOT_ID, bot=True,
                                               display_name="wherefrom")
@@ -50,7 +56,7 @@ class Replied(B.discord.Message):
     clean_content = property(lambda self: self.content)
 
 
-def replied_message(id=500, attachments=(), author_id=BOT_ID, text="",
+def replied_message(id=450, attachments=(), author_id=BOT_ID, text="",
                     display_name=None):
     m = Replied.__new__(Replied)
     m.author = types.SimpleNamespace(id=author_id, bot=author_id == BOT_ID,
@@ -58,10 +64,11 @@ def replied_message(id=500, attachments=(), author_id=BOT_ID, text="",
     m.attachments = list(attachments)
     m.content = text
     m.id = id
+    m.reference = None
     return m
 
 
-def bot_message(id=500, attachments=()):
+def bot_message(id=450, attachments=()):
     """A message authored by the bot, as `reference.resolved` would give it."""
     return replied_message(id=id, attachments=attachments)
 
@@ -90,10 +97,13 @@ check("bare mention -> empty", B.strip_bot_mention(Msg(MENTION)) == "")
 # --- handle_mention gating, without touching the network ---
 calls = []
 audio_calls = []
+names_seen = []
 answer_ok = True
-async def fake_answer(question, image_urls, history=None, who="someone", audio=()):
+async def fake_answer(question, image_urls, history=None, who="someone", audio=(),
+                      names=()):
     calls.append((question, list(image_urls), list(history or [])))
     audio_calls.append(list(audio))
+    names_seen.append(list(names))
     return ("answer", answer_ok)
 real_answer_mention = B.answer_mention
 B.answer_mention = fake_answer
@@ -211,6 +221,31 @@ check("both attachments travel together",
       _asked["audio"] == [("BASE64", "ogg")] and _asked["image_urls"] == ["https://cdn/x.png"])
 check("and they keep the tools", _asked["tools"] != ())
 
+# A picture only in the history still picks the image model and feeds the tool.
+_hist_only = [{"role": "user", "content": [text_part("alpha: look"), img_part("https://cdn/h.png")]}]
+_picked = {}
+async def _spy_hist(session, context, question, **kw):
+    _picked.update(kw)
+    return CA.ChatReply("ok", "m/1", 0.0)
+_spy_ask_before, B.ask = B.ask, _spy_hist
+_tools_made = []
+_RealTools = B.AgentTools
+class _SpyTools(_RealTools):
+    def __init__(self, image_url, *a, **k):
+        _tools_made.append(image_url)
+        super().__init__(image_url, *a, **k)
+B.AgentTools = _SpyTools
+asyncio.run(real_answer_mention("q", [], _hist_only))
+check("a history-only picture picks the image model", _picked["model"] == B.OPENROUTER_IMAGE_MODEL)
+check("a history-only picture feeds the tool", _tools_made[-1] == "https://cdn/h.png")
+_two = [{"role": "user", "content": [text_part("a"), img_part("https://cdn/old.png")]},
+        {"role": "user", "content": [text_part("b"), img_part("https://cdn/new.png")]}]
+asyncio.run(real_answer_mention("q", [], _two))
+check("the tool takes the nearest history picture", _tools_made[-1] == "https://cdn/new.png")
+asyncio.run(real_answer_mention("q", ["https://cdn/q.png"], _two))
+check("the question's own picture beats the history's", _tools_made[-1] == "https://cdn/q.png")
+B.AgentTools = _RealTools
+B.ask = _spy_ask_before
 _asked.clear()
 asyncio.run(real_answer_mention("q", [], None, "someone"))
 check("no audio keeps the tools", _asked["tools"] != ())
@@ -237,18 +272,25 @@ def bot_message_with(images=(), author_id=BOT_ID, text=""):
 calls.clear(); fresh_throttle(); fresh_memory()
 old = bot_message_with([img], author_id=777)          # someone else's image
 asyncio.run(run(Msg(f"{MENTION} where is this from", reference=ref(resolved=old))))
-check("image taken from the replied-to message",
-      calls == [("user1: where is this from", ["https://cdn/x.png"], [])])
+check("a replied-to image rides on its own turn, not the question",
+      calls == [("user1: where is this from", [],
+                 [{"role": "user", "content": [text_part(f"user777: {B.IMAGE_MARK}"),
+                                               img_part("https://cdn/x.png")]}])])
 
 calls.clear(); fresh_throttle(); fresh_memory()
 own = types.SimpleNamespace(url="https://cdn/mine.png", filename="mine.png", content_type="image/png")
 asyncio.run(run(Msg(f"{MENTION} compare", attachments=[own], reference=ref(resolved=old))))
-check("own image first, replied-to image after",
-      calls[0][1] == ["https://cdn/mine.png", "https://cdn/x.png"])
+check("own image stays on the question, the replied-to one on its turn",
+      calls[0][1] == ["https://cdn/mine.png"]
+      and calls[0][2][0]["content"][1] == img_part("https://cdn/x.png"))
 
 calls.clear(); fresh_throttle(); fresh_memory()
 asyncio.run(run(Msg(f"{MENTION} again", attachments=[img], reference=ref(resolved=old))))
-check("the same image isn't sent twice", calls[0][1] == ["https://cdn/x.png"])
+check("an image posted again is handed over on both, and build_request keeps it on the question only",
+      calls[0][1] == ["https://cdn/x.png"] and len(calls[0][2]) == 1
+      and B.history_image_urls(calls[0][2]) == ["https://cdn/x.png"]
+      and CA.history_image_urls(CA.build_request("c", "q", "m/1", 50, calls[0][1],
+                                                 history=calls[0][2])["messages"][1:-1]) == [])
 
 # --- the message being replied to is context, even when memory never saw it ---
 calls.clear(); fresh_throttle(); fresh_memory()
@@ -274,6 +316,156 @@ calls.clear(); fresh_throttle(); fresh_memory()
 imageonly = replied_message(id=702, attachments=[img], text="")
 asyncio.run(run(Msg(f"{MENTION} where from", reference=ref(resolved=imageonly))))
 check("an image-only replied message adds no empty turn", calls[0][2] == [])
+
+# --- the reply chain: every message up the thread, pictures included ---
+import logging
+from collections import deque
+
+def linked(*parents):
+    """Messages chained oldest first; each one replies to the one before it."""
+    for older, newer in zip(parents, parents[1:]):
+        newer.reference = ref(resolved=older, message_id=older.id)
+    return parents[-1]
+
+def fake_channel(fetch=None):
+    async def never(mid): raise AssertionError("fetched instead of using the chain")
+    return types.SimpleNamespace(id=10, fetch_message=fetch or never)
+
+photo = replied_message(id=100, attachments=[img], author_id=888, text="look at this",
+                        display_name="alpha")
+answer_msg = replied_message(id=101, text="a cat probably")
+tip = linked(photo, answer_msg)
+
+calls.clear(); names_seen.clear(); fresh_throttle(); fresh_memory()
+asyncio.run(run(Msg("tell me more", reference=ref(resolved=tip, message_id=101))))
+check("a chain image lands on its own turn, not the question", calls[0][1] == [])
+check("the chain is sent as history, oldest first, the picture on alpha's turn",
+      calls[0][2] == [{"role": "user", "content": [text_part("alpha: look at this"),
+                                                   img_part("https://cdn/x.png")]},
+                      {"role": "assistant", "content": "a cat probably"}])
+check("the names to strip cover the speaker, the chain and nobody else",
+      set(names_seen[0]) == {"user1", "alpha", "user4242"})
+
+# Memory and chain merge by message id, not by arrival.
+calls.clear(); fresh_throttle(); fresh_memory()
+B.conversations.remember(10, "user", "older", message_id=90)
+B.conversations.remember(10, "assistant", "no id", message_id=None)
+B.conversations.remember(10, "assistant", "newer", message_id=110)
+middle = replied_message(id=100, author_id=888, text="between", display_name="alpha")
+asyncio.run(run(Msg(f"{MENTION} and this", reference=ref(resolved=middle))))
+check("a chain turn lands before the first newer memory entry",
+      [m["content"] for m in calls[0][2]] == ["older", "no id", "alpha: between", "newer"])
+
+calls.clear(); fresh_throttle(); fresh_memory()
+B.conversations.remember(10, "assistant", "a cat probably", message_id=101)
+asyncio.run(run(Msg("more?", reference=ref(resolved=tip, message_id=101))))
+check("a known chain turn isn't sent twice, an unknown one is added",
+      [text_of(m) for m in calls[0][2]] == ["alpha: look at this", "a cat probably"])
+
+# A remembered turn gets its pictures on a copy; memory stays text-only.
+calls.clear(); fresh_throttle(); fresh_memory()
+B.conversations.remember(10, "user", "alpha: look at this", message_id=100)
+asyncio.run(run(Msg("more?", reference=ref(resolved=tip, message_id=101))))
+check("a known turn gets the pictures on a copy",
+      calls[0][2][0]["content"] == [text_part("alpha: look at this"),
+                                    img_part("https://cdn/x.png")])
+check("memory itself is untouched",
+      B.conversations.history(10)[0] == {"role": "user", "content": "alpha: look at this"})
+
+# The bot's own message with a picture sends no picture.
+calls.clear(); fresh_throttle(); fresh_memory()
+own_pic = replied_message(id=120, attachments=[img], text="here you go")
+asyncio.run(run(Msg("more?", reference=ref(resolved=own_pic))))
+check("a bot-authored chain message carries no image",
+      calls[0][1] == [] and calls[0][2] == [{"role": "assistant", "content": "here you go"}])
+
+calls.clear(); fresh_throttle(); fresh_memory()
+silent = replied_message(id=99, attachments=[img], author_id=888, text="")
+asyncio.run(run(Msg("more?", reference=ref(resolved=linked(silent, answer_msg)))))
+check("a chain message with no text keeps a turn, marked, with its picture",
+      calls[0][1] == []
+      and calls[0][2][0]["content"] == [text_part(f"user888: {B.IMAGE_MARK}"),
+                                        img_part("https://cdn/x.png")]
+      and calls[0][2][1]["content"] == "a cat probably")
+
+# Walking stops at a loop, at the limit, at a gap and at a forward.
+loop_a = replied_message(id=1, author_id=888, text="a")
+loop_b = replied_message(id=2, author_id=888, text="b")
+loop_a.reference = ref(resolved=loop_b, message_id=2)
+loop_b.reference = ref(resolved=loop_a, message_id=1)
+start = Msg("x", reference=ref(resolved=loop_b, message_id=2))
+start.channel = fake_channel()
+check("a cycle ends the walk", [m.id for m in asyncio.run(B.reply_chain(start))] == [2, 1])
+
+long_run = [replied_message(id=200 + i, author_id=888, text="t") for i in range(6)]
+start = Msg("x", reference=ref(resolved=linked(*long_run)))
+start.channel = fake_channel()
+check("the limit ends the walk", len(asyncio.run(B.reply_chain(start, 3))) == 3)
+check("the walk is nearest first",
+      [m.id for m in asyncio.run(B.reply_chain(start, 3))] == [205, 204, 203])
+check("the default limit is the constant",
+      len(asyncio.run(B.reply_chain(start))) == min(6, B.MAX_REPLY_CHAIN))
+
+gone = Msg("x", reference=ref(resolved=None, message_id=5))
+async def not_found(mid):
+    raise B.discord.NotFound(types.SimpleNamespace(status=404, reason="Not Found"), "gone")
+gone.channel = fake_channel(not_found)
+check("an unfetchable parent ends the walk", asyncio.run(B.reply_chain(gone)) == [])
+
+fwd = Msg("x", reference=types.SimpleNamespace(
+    resolved=photo, message_id=None, type=B.discord.MessageReferenceType.forward))
+check("a forward isn't walked", asyncio.run(B.reply_chain(fwd)) == [])
+
+# The client's cache answers before a fetch does.
+cached = replied_message(id=77, author_id=888, text="cached")
+B.bot._connection._messages = deque([cached])
+via_cache = Msg("x", reference=ref(resolved=None, message_id=77))
+via_cache.channel = fake_channel()
+check("a cached parent is used without a fetch",
+      asyncio.run(B.reply_chain(via_cache)) == [cached])
+B.bot._connection._messages = None
+
+# A label the model copies from the history never reaches the channel or memory.
+class LogTap(logging.Handler):
+    def __init__(self): super().__init__(); self.lines = []
+    def emit(self, record): self.lines.append(record.getMessage())
+tap = LogTap()
+B.log.addHandler(tap)
+B.answer_mention = real_answer_mention
+_model_says = {"text": ""}
+async def echo_ask(session, context, question, **kw):
+    return CA.ChatReply(_model_says["text"], "m/1", 0.0)
+B.bot.session = None
+_real_ask, B.ask = B.ask, echo_ask
+bravo_msg = replied_message(id=300, author_id=999, text="hello", display_name="bravo")
+
+def labelled(said_text, speaker_msg=None):
+    fresh_throttle(); fresh_memory(); tap.lines.clear()
+    _model_says["text"] = said_text
+    m = Msg(f"{MENTION} hi", reference=ref(resolved=speaker_msg) if speaker_msg else None)
+    asyncio.run(run(m))
+    return m.replies[0], B.conversations.history(10)[-1]["content"]
+
+posted, remembered_turn = labelled("user1: **bravo (replying to you):** the answer", bravo_msg)
+check("the posted reply has no label", posted == "the answer")
+check("the remembered reply has no label either", remembered_turn == "the answer")
+check("a strip is logged, without the text",
+      "Stripped a speaker label from the reply" in tap.lines
+      and not any("the answer" in line for line in tap.lines))
+posted, _ = labelled("wherefrom:\nthe answer")
+check("the bot's own name is stripped, newline kept out", posted == "the answer")
+posted, _ = labelled("bravo:\nthe answer", bravo_msg)
+check("a label followed by a newline is stripped", posted == "the answer")
+posted, _ = labelled("bravo:", bravo_msg)
+check("a bare label is returned as it was, not emptied", posted == "bravo:")
+check("a bare label logs no strip", "Stripped a speaker label from the reply" not in tap.lines)
+posted, _ = labelled("Note: this stays")
+check("a generic label is kept", posted == "Note: this stays")
+posted, _ = labelled("bravo: not in this thread")
+check("a name outside the thread is kept", posted == "bravo: not in this thread")
+B.ask = _real_ask
+B.answer_mention = fake_answer
+B.log.removeHandler(tap)
 
 # --- memory carries across messages, and is per channel ---
 calls.clear(); fresh_throttle(); fresh_memory()

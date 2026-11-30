@@ -14,7 +14,7 @@ from typing import NamedTuple
 
 import aiohttp
 
-from chat_agent import FREE_ROUTER_MODEL, ask_once
+from chat_agent import FREE_ROUTER_MODEL, ask_once, with_images
 
 DEFAULT_THRESHOLD = 70
 DEFAULT_DEBOUNCE_SECONDS = 5
@@ -375,10 +375,10 @@ async def judge(
     return Judgement(parse_verdict(reply.text, len(records)), reply.cost, reply.model)
 
 
-def build_reply_history(records: Sequence[MessageRecord], bot_id: int) -> list[dict]:
-    """Turns in the mention path's `name: text` shape, replies marked.
-
-    Only other people's turns are annotated."""
+def build_reply_history(
+    records: Sequence[MessageRecord], bot_id: int, image_record: int | None = None
+) -> list[dict]:
+    """Turns in `name: text` shape; `image_record` is the one that carries pictures."""
     parents = {record.message_id: record for record in records}
     history = []
     for index, record in enumerate(records):
@@ -395,22 +395,31 @@ def build_reply_history(records: Sequence[MessageRecord], bot_id: int) -> list[d
         if parent is not None and not adjacent:
             who = "you" if parent.author_id == bot_id else flatten(parent.author, MAX_AUTHOR_CHARS)
             note = f" (replying to {who})"
-        history.append({"role": "user", "content": f"{name}{note}: {content}"})
+        turn = {"role": "user", "content": f"{name}{note}: {content}"}
+        if index == image_record:
+            turn = with_images(turn, record.image_urls[:MAX_REPLY_IMAGES])
+        history.append(turn)
     return history
+
+
+def image_source(records: Sequence[MessageRecord], target: int | None = None) -> int | None:
+    """Index of the record whose pictures a reply looks at: the target's, else
+    the most recent that has any."""
+    if target is not None and 1 <= target <= len(records):
+        if records[target - 1].image_urls:
+            return target - 1
+    for index in range(len(records) - 1, -1, -1):
+        if records[index].image_urls:
+            return index
+    return None
 
 
 def images_for_reply(
     records: Sequence[MessageRecord], target: int | None = None
 ) -> list[str]:
-    """The targeted message's pictures, else the most recent ones on offer."""
-    if target is not None and 1 <= target <= len(records):
-        chosen = records[target - 1]
-        if chosen.image_urls:
-            return list(chosen.image_urls[:MAX_REPLY_IMAGES])
-    for record in reversed(records):
-        if record.image_urls:
-            return list(record.image_urls[:MAX_REPLY_IMAGES])
-    return []
+    """The pictures of `image_source`, capped."""
+    source = image_source(records, target)
+    return [] if source is None else list(records[source].image_urls[:MAX_REPLY_IMAGES])
 
 
 def prompting_record(

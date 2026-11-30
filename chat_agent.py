@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import re
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
@@ -108,14 +109,26 @@ def estimate_tokens(text: str) -> int:
     return -(-len(text) // CHARS_PER_TOKEN)
 
 
+def _content_chars(content: str | list[dict] | None) -> int:
+    """Characters of text; a picture part counts nothing, as documented."""
+    if isinstance(content, list):
+        return sum(len(p.get("text") or "") for p in content if p.get("type") == "text")
+    return len(content or "")
+
+
+def _has_image(turn: dict) -> bool:
+    content = turn.get("content")
+    return isinstance(content, list) and any(p.get("type") == "image_url" for p in content)
+
+
 def _history_chars(history: Sequence[dict]) -> int:
-    return sum(len(m.get("content") or "") for m in history)
+    return sum(_content_chars(m.get("content")) for m in history)
 
 
 def fit_to_budget(
     context: str, history: Sequence[dict], question: str, max_tokens: int
 ) -> Prompt:
-    """Budget covers the history and the question, oldest history first.
+    """Budget covers history and question; trims the oldest picture-less turn first.
 
     The system prompt and the images are never counted."""
     kept = list(history)
@@ -129,7 +142,9 @@ def fit_to_budget(
 
     running = _history_chars(kept)
     while kept and len(question) + running > budget:
-        running -= len(kept.pop(0).get("content") or "")
+        # A picture is what a follow-up is usually about, so its turn goes last.
+        victim = next((i for i, m in enumerate(kept) if not _has_image(m)), 0)
+        running -= _content_chars(kept.pop(victim).get("content"))
 
     question = question[: max(budget - running, MIN_QUESTION_CHARS)]
     return Prompt(context, kept, question, original - len(question) - running)
@@ -181,9 +196,7 @@ class Conversation:
         self._log: dict[int, deque[tuple[float, dict, int | None]]] = {}
 
     def history(self, key: int, now: float | None = None) -> list[dict]:
-        now = time.monotonic() if now is None else now
-        self._expire(key, now)
-        return [message for _, message, _ in self._log.get(key, ())]
+        return [turn for _, turn in self.entries(key, now)]
 
     def remember(
         self,
@@ -199,6 +212,12 @@ class Conversation:
         self._expire(key, now)
         entries = self._log.setdefault(key, deque(maxlen=self.max_messages))
         entries.append((now, {"role": role, "content": content}, message_id))
+
+    def entries(self, key: int, now: float | None = None) -> list[tuple[int | None, dict]]:
+        """(discord message id, turn) pairs, oldest first; the id may be None."""
+        now = time.monotonic() if now is None else now
+        self._expire(key, now)
+        return [(mid, message) for _, message, mid in self._log.get(key, ())]
 
     def knows(self, key: int, message_id: int | None) -> bool:
         """Whether a discord message is already a turn here, by id not by text."""
@@ -216,11 +235,82 @@ class Conversation:
             del self._log[key]
 
 
-def replied_turn(author: str, text: str, from_bot: bool) -> dict:
-    """The message a reply points at, as one history turn."""
+def strip_speaker_label(text: str, names: Iterable[str]) -> str:
+    """Drops leading `name:` labels that name one of `names`, nothing else."""
+    wanted = sorted({n.strip() for n in names if n and n.strip()}, key=len, reverse=True)
+    if not wanted:
+        return text
+    alternatives = "|".join(re.escape(n) for n in wanted)
+    label = re.compile(
+        rf"\s*[*_~]*(?:{alternatives})[*_~]*"
+        r"(?:\s*\([^)\n]{0,100}\))?[*_~]*\s*:[*_~]*\s*",
+        re.IGNORECASE,
+    )
+    stripped = text
+    while (found := label.match(stripped)) is not None:
+        stripped = stripped[found.end():]
+    return stripped if stripped.strip() else text
+
+
+def image_parts(image_urls: Iterable[str]) -> list[dict]:
+    return [{"type": "image_url", "image_url": {"url": url}} for url in image_urls]
+
+
+def with_images(turn: dict, image_urls: Sequence[str]) -> dict:
+    """A copy of a user turn carrying pictures; the original is never touched."""
+    if not image_urls or turn.get("role") != "user":
+        return turn
+    content = turn["content"]
+    text_part = content if isinstance(content, list) else [{"type": "text", "text": content}]
+    return {**turn, "content": [*text_part, *image_parts(image_urls)]}
+
+
+def history_image_urls(history: Sequence[dict]) -> list[str]:
+    """Every picture in the history, newest turn first."""
+    urls = []
+    for turn in reversed(history):
+        content = turn.get("content")
+        if isinstance(content, list):
+            urls += [p["image_url"]["url"] for p in content if p.get("type") == "image_url"]
+    return urls
+
+
+def cap_images(history: Sequence[dict], question_images: Sequence[str]) -> list[dict]:
+    """Copies of the turns holding at most MAX_IMAGES distinct pictures between them
+    and the question's, newest turn first; older ones keep their text."""
+    seen = set(question_images)
+    room = max(MAX_IMAGES - len(question_images), 0)
+    capped = []
+    for turn in reversed(history):
+        content = turn.get("content")
+        if not isinstance(content, list):
+            capped.append(turn)
+            continue
+        parts = []
+        for part in content:
+            if part.get("type") == "image_url":
+                url = part["image_url"]["url"]
+                if url in seen or not room:
+                    continue
+                seen.add(url)
+                room -= 1
+            parts.append(part)
+        if all(p.get("type") == "text" for p in parts):
+            capped.append({**turn, "content": "".join(p.get("text") or "" for p in parts)})
+        else:
+            capped.append({**turn, "content": parts})
+    return capped[::-1]
+
+
+def replied_turn(
+    author: str, text: str, from_bot: bool, image_urls: Sequence[str] = ()
+) -> dict:
+    """The message a reply points at, as one history turn. The bot's own turns
+    stay text: an assistant turn can't carry a picture."""
     if from_bot:
         return {"role": "assistant", "content": text[:MAX_QUESTION_CHARS]}
-    return {"role": "user", "content": f"{author}: {text}"[:MAX_QUESTION_CHARS]}
+    turn = {"role": "user", "content": f"{author}: {text}"[:MAX_QUESTION_CHARS]}
+    return with_images(turn, image_urls)
 
 
 # Without this the model reads an attachment as an image, whatever it actually is.
@@ -274,6 +364,9 @@ def build_request(
     audio: Sequence[tuple[str, str]] = (),
 ) -> dict:
     prompt = fit_to_budget(context, history, question, max_context_tokens)
+    # The question's pictures come first, then the history's, nearest turn first.
+    image_urls = image_urls[:MAX_IMAGES]
+    turns = cap_images(prompt.history, image_urls)
     body = {
         **model_field(model),
         "max_tokens": max_tokens,
@@ -281,7 +374,7 @@ def build_request(
         "reasoning": {"enabled": False},
         "messages": [
             {"role": "system", "content": prompt.context},
-            *prompt.history,
+            *turns,
             {"role": "user", "content": _user_content(prompt.question, image_urls, audio)},
         ],
     }

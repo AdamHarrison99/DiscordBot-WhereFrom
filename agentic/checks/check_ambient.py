@@ -340,6 +340,29 @@ check("a reply to something outside the window is unmarked",
 check("the bot's own turns are never annotated",
       threaded[1]["content"] == "my answer")
 
+# The pictures sit on the turn of the record they came from.
+check("image_source names the targeted record", A.image_source(shots, 1) == 0)
+check("image_source falls back to the newest image-bearing record",
+      A.image_source(shots, 2) == 2 and A.image_source(shots, None) == 2)
+check("image_source is None with no pictures", A.image_source([rec(text="hi")]) is None)
+pics = [
+    rec(author="alpha", text="one", images=("a.png",), mid=1),
+    rec(author="wherefrom", author_id=BOT_ID, is_bot=True, text="mine", images=("z.png",), mid=2),
+    rec(author="charlie", text="", images=("b.png", "c.png", "d.png"), mid=3),
+]
+on_turns = A.build_reply_history(pics, BOT_ID, A.image_source(pics, 3))
+check("the chosen record's turn carries its pictures, capped",
+      on_turns[2]["content"] == [
+          {"type": "text", "text": f"charlie: {A.IMAGE_MARK}"},
+          {"type": "image_url", "image_url": {"url": "b.png"}},
+          {"type": "image_url", "image_url": {"url": "c.png"}}])
+check("other turns stay text", isinstance(on_turns[0]["content"], str))
+check("the bot's own turn stays text", on_turns[1] == {"role": "assistant", "content": "mine"})
+check("no chosen record means all text",
+      all(isinstance(t["content"], str) for t in A.build_reply_history(pics, BOT_ID)))
+check("a chosen bot record gets no picture",
+      all(isinstance(t["content"], str) for t in A.build_reply_history(pics, BOT_ID, 1)))
+
 # --- who a reply is for ---
 people = [rec(author="alpha", author_id=1, mid=1),
           rec(author="wherefrom", author_id=BOT_ID, is_bot=True, mid=2),
@@ -732,12 +755,13 @@ def as_reply(mid, text, author_id=BOT_ID):
     m = Replied.__new__(Replied)
     m.author = types.SimpleNamespace(id=author_id, bot=author_id == BOT_ID,
                                      display_name="wherefrom")
-    m.attachments, m.content, m.id = [], text, mid
+    m.attachments, m.content, m.id, m.reference = [], text, mid, None
     return m
 
 
 seen = []
-async def fake_answer(question, image_urls, history=None, who="someone", audio=()):
+async def fake_answer(question, image_urls, history=None, who="someone", audio=(),
+                      names=()):
     seen.append((question, list(history or [])))
     return ("follow-up answer", True)
 
@@ -808,6 +832,28 @@ check("the reply context comes from the file",
 check("the persona is still in the reply context",
       session.bodies[1]["messages"][0]["content"].startswith(B.AGENT_CONTEXT[:40]))
 check("typing shows for the reply only", channel.typed == 1)
+
+# compose_ambient puts the pictures on the record's turn and none on the instruction.
+img_records = [rec(author="alpha", text="look", images=("a.png",), mid=40, at=NOW),
+               rec(author="bravo", text="nice", mid=41, at=NOW + 1)]
+sess = serve("ok", "ok")
+asyncio.run(B.compose_ambient(Channel(), img_records, 1))
+sent_msgs = sess.bodies[0]["messages"]
+check("the picture rides on its record's turn",
+      sent_msgs[1]["content"][1] == {"type": "image_url", "image_url": {"url": "a.png"}})
+check("the instruction carries no picture", isinstance(sent_msgs[-1]["content"], str))
+
+# A label copied from the transcript is stripped before posting, for a record
+# author's name and for the bot's own.
+for label in ("alpha", "wherefrom"):
+    channel = Channel()
+    arm(reply=f"{label}: hi there")
+    asyncio.run(B.run_ambient(channel))
+    posted = [c for _, c, _ in channel.replied] + [c for c, _ in channel.sent]
+    check(f"a reply labelled with {label} is posted without it",
+          len(posted) == 1 and posted[0].endswith("hi there") and ": " not in posted[0][:20])
+    check(f"and remembered without the {label} label",
+          B.conversations.history(CHANNEL)[-1]["content"] == "hi there")
 
 # The gate pointing at a message it has answered is a cue to say nothing.
 answered = [rec(author="alpha", text="where is this from", mid=20, at=NOW),

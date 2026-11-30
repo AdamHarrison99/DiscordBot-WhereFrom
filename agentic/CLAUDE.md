@@ -237,13 +237,51 @@ behind it, not the runner itself.
   model with the message it was answering missing entirely. `post_ambient` now records the
   exchange — the bot's line plus the message it answered — into `conversations` once the
   send succeeds. Turns carry the discord message id, and `Conversation.knows` is asked
-  before `with_replied_context` adds the replied-to message, so the ordinary case of
+  before `with_chain_context` adds a replied-to message, so the ordinary case of
   replying to the answer just given doesn't send it twice. Compared by id, not by text: a
   degraded plain send carries an `<@id>` prefix the memory line doesn't have.
 - **`build_reply_history` annotates other people's turns only.** A turn answering
   something other than the line above it gets `(replying to bravo)`, or `(replying to you)`
   for the bot's own message. Not on assistant turns: the model reads those as its own
   wording and imitates the parenthetical.
+- **A reply never starts with a `name:` label, and code enforces it.** Every user turn is
+  sent as `name: text`, so models copy the format and answer as `bravo: ...`; the persona
+  telling them not to didn't hold. `strip_speaker_label` removes leading labels naming a
+  known speaker — the bot, the asker, each author in the reply chain, each ambient record
+  author — with markdown around the name or a `(replying to x)` parenthetical, stacked or
+  not. Only names it is given, so `Note:` survives; a reply that is nothing but a label is
+  kept as it was. It runs in `answer_mention` and `compose_ambient` *before* the text is
+  posted or remembered: a labelled reply in `conversations` teaches the next turn to repeat it.
+- **A mention walks the whole reply chain, not one hop.** Asking about a picture by replying
+  to the bot's answer puts the picture two hops up; with one hop the model never saw it and
+  made the details up. `reply_chain` follows `reference` upward, nearest first, up to
+  `MAX_REPLY_CHAIN` (10), through `resolve_reference`, which tries the client cache before a
+  fetch; it stops at a gap, a forward, a loop or the limit. Clips come from the message first,
+  then each chain message nearest first. Chain turns memory lacks are slotted into
+  `Conversation.entries` by snowflake id (before the first newer entry; id-less entries keep
+  their place), so history stays chronological. This sends up to ten messages from people who
+  never addressed the bot to OpenRouter, where one went before — the cost of answering a
+  reply chain rather than a line.
+- **A picture rides on the turn of the message it came with.** Attached to the question, the
+  model couldn't tell who posted which. The message's own pictures stay on the question; a
+  person's chain message becomes a user turn of parts (`name: text` plus `image_url` parts,
+  built by `replied_turn(..., image_urls=)`), with `ambient.IMAGE_MARK` as the text when they
+  typed nothing. A message already in memory gets a `with_images` *copy* of its turn — memory
+  stays text-only, because CDN URLs expire. The bot's own messages are assistant turns and
+  never carry one; assistant content can't. Anything reading history `content` must handle
+  parts: `_content_chars` counts the text parts and leaves pictures uncounted.
+- **`MAX_IMAGES` caps the whole request, inside `build_request`.** `cap_images` keeps the
+  question's pictures first, then history turns newest to oldest, sends a repeated URL once,
+  and strips the image parts of older turns past the cap while keeping their text. It runs
+  after `fit_to_budget`, so a turn the budget dropped never uses up the cap — and
+  `fit_to_budget` drops turns without a picture before turns with one, or a follow-up would
+  lose the very picture it is about. `answer_mention` picks the image model when the
+  question or any turn has a picture, and `find_image_source` gets the question's first,
+  else the newest in the history (`history_image_urls`).
+- **Ambient pictures sit on their record's turn too.** `images_for_reply`'s selection is
+  unchanged (the target's, else the most recent record's, capped at `MAX_REPLY_IMAGES`);
+  `image_source` returns *which record* that is, and `build_reply_history(..., image_record)`
+  puts them on that turn by index, not by matching text. The instruction carries none.
 - **The gate's wording is a file, not code, and so is the reply's.**
   `judge_template.md` holds a `# System` and a `# Template` section;
   `reply_template.md` holds `# Context` and `# Instruction` — what `AMBIENT_CONTEXT_NOTE`
@@ -573,14 +611,14 @@ is unit-tested offline. The SauceNAO fallback landed after that and has **not** 
 verified live.
 
 **@-mention chat is built and works live** (`chat_agent.py`, `plans/MENTION_AGENT_PLAN.md`).
-758 offline checks (150 `chat_agent`, 223 `bot.py` wiring against faked messages, 36
-`web_search`, 68 `page_reader`, 281 `ambient`), plus both paths verified end-to-end
+843 offline checks (192 `chat_agent`, 252 `bot.py` wiring against faked messages, 36
+`web_search`, 68 `page_reader`, 295 `ambient`), plus both paths verified end-to-end
 against the real API — text and an image correctly described, $0.0001–0.002 a reply. `agent_context.md` is read
 at startup only — there is deliberately no reload command, so a personality edit needs a
 restart.
 
 **Ambient replies are built, offline-verified, and the gate is calibrated** (2026-08-26):
-`ambient.py` plus its `bot.py` wiring, 281 checks covering the buffer, every named refusal,
+`ambient.py` plus its `bot.py` wiring, 295 checks covering the buffer, every named refusal,
 the debounce and its deadline, verdict parsing, reply shaping, the gate prompt file and both
 mid-flight aborts. The gate itself has now been run against real models through the real
 `run_ambient` — `agentic/tools/probe_gate.py`, eight transcripts with known answers — and

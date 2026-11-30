@@ -323,6 +323,122 @@ check("the bot's own replied turn is an unnamed assistant turn",
 check("a long replied message is cut",
       len(ca.replied_turn("a", "x" * 5000, from_bot=True)["content"])
       == ca.MAX_QUESTION_CHARS)
+# Pictures ride on the turn of the message they came with.
+pic_turn = ca.replied_turn("alpha", "look", from_bot=False, image_urls=["u1", "u2"])
+check("a person's replied turn carries its pictures as parts",
+      pic_turn == {"role": "user", "content": [
+          {"type": "text", "text": "alpha: look"},
+          {"type": "image_url", "image_url": {"url": "u1"}},
+          {"type": "image_url", "image_url": {"url": "u2"}}]})
+check("the bot's replied turn ignores pictures",
+      ca.replied_turn("w", "mine", from_bot=True, image_urls=["u1"])
+      == {"role": "assistant", "content": "mine"})
+stored = {"role": "user", "content": "alpha: look"}
+copied = ca.with_images(stored, ["u1"])
+check("with_images copies, never mutating the stored turn",
+      copied is not stored and stored == {"role": "user", "content": "alpha: look"}
+      and isinstance(copied["content"], list))
+check("with_images without pictures returns the turn as it was", ca.with_images(stored, []) is stored)
+check("history_image_urls reads newest first",
+      ca.history_image_urls([ca.replied_turn("a", "x", False, ["old"]),
+                             {"role": "assistant", "content": "t"},
+                             ca.replied_turn("b", "y", False, ["new1", "new2"])])
+      == ["new1", "new2", "old"])
+
+def with_pics(name, *urls): return ca.replied_turn(name, "t", False, list(urls))
+def count_pics(msgs):
+    return [sum(1 for p in m["content"] if p["type"] == "image_url")
+            if isinstance(m["content"], list) else 0 for m in msgs]
+
+many_hist = [with_pics("a", "a1", "a2"), with_pics("b", "b1", "b2"), with_pics("c", "c1", "c2")]
+capped_req = ca.build_request("ctx", "q", "m/1", 50, ["q1"], history=many_hist)["messages"]
+check("build_request caps pictures across history and question",
+      sum(count_pics(capped_req[1:-1])) + count_pics(capped_req[-1:])[0] == ca.MAX_IMAGES)
+check("the question's pictures win the cap", count_pics(capped_req[-1:]) == [1])
+check("nearest history turns keep theirs, oldest lose them first",
+      count_pics(capped_req[1:-1]) == [0, 1, 2])
+check("a stripped turn keeps its text",
+      capped_req[1] == {"role": "user", "content": "a: t"})
+check("a partly stripped turn keeps its first pictures in order",
+      [p.get("image_url", {}).get("url") for p in capped_req[2]["content"]] == [None, "b1"])
+full_q = ca.build_request("ctx", "q", "m/1", 50, ["q"] * 6, history=many_hist)["messages"]
+check("a full question leaves the history none",
+      count_pics(full_q[-1:]) == [ca.MAX_IMAGES] and sum(count_pics(full_q[1:-1])) == 0)
+check("the cap never mutates the caller's history", count_pics(many_hist) == [2, 2, 2])
+
+# A picture shown twice is sent once: on the question, else the newest turn.
+dup_hist = [with_pics("a", "same", "x1"), with_pics("b", "same")]
+dup = ca.build_request("ctx", "q", "m/1", 50, history=dup_hist)["messages"]
+check("two turns with one URL keep it only on the newer",
+      count_pics(dup[1:-1]) == [1, 1] and dup[2]["content"][1]["image_url"]["url"] == "same"
+      and [p["image_url"]["url"] for p in dup[1]["content"] if p["type"] == "image_url"] == ["x1"])
+dup_q = ca.build_request("ctx", "q", "m/1", 50, ["same"], history=dup_hist)["messages"]
+check("a URL on the question is dropped from the turns",
+      count_pics(dup_q[-1:]) == [1] and count_pics(dup_q[1:-1]) == [1, 0] and dup_q[2]["content"] == "b: t")
+check("a repeated URL doesn't spend the cap twice",
+      count_pics(ca.build_request("ctx", "q", "m/1", 50, ["same"] + ["q"] * 2,
+                                  history=[with_pics("a", "same", "n1", "n2")])["messages"][1:-1]) == [1])
+
+# List content counts by its text parts; pictures stay uncounted.
+list_turn = ca.replied_turn("alpha", "x" * 100, False, ["u1"])
+check("a picture part adds no characters", ca._history_chars([list_turn]) == len("alpha: " + "x" * 100))
+short_turn = ca.replied_turn("alpha", "x" * 53, False, ["u1"])
+check("fit_to_budget counts a list turn's text, not its picture",
+      ca.fit_to_budget("c", [short_turn, {"role": "assistant", "content": "y" * 50}], "q",
+                       max_tokens=100 // ca.CHARS_PER_TOKEN).history == [short_turn])
+
+# Trimming spares picture turns: an old picture outlives newer text-only turns.
+def txt(c, n=40): return {"role": "user", "content": f"{c}: " + "t" * n}
+def pic(c, n=40, url="u"): return ca.replied_turn(c, "t" * n, False, [url])
+old_pic = pic("p1")
+trim_hist = [txt("a"), old_pic, txt("b"), txt("c")]
+cut = ca.fit_to_budget("c", trim_hist, "q", 120 // ca.CHARS_PER_TOKEN)
+check("an old picture turn survives while newer text-only turns go",
+      old_pic in cut.history and [m["content"][:2] for m in cut.history if isinstance(m["content"], str)] == ["c:"])
+check("kept turns keep their relative order", cut.history == [old_pic, trim_hist[3]])
+two_pics = [pic("p1", url="u1"), pic("p2", url="u2"), pic("p3", url="u3")]
+cut = ca.fit_to_budget("c", two_pics, "q", 100 // ca.CHARS_PER_TOKEN)
+check("with only picture turns left the oldest goes first", cut.history == two_pics[1:])
+cut = ca.fit_to_budget("c", [pic("p1", 300)], "q" * 500, 100 // ca.CHARS_PER_TOKEN)
+check("the question trim still applies after the history is gone",
+      cut.history == [] and len(cut.question) == ca.MIN_QUESTION_CHARS)
+
+check("entries pairs each turn with its id, oldest first",
+      ided.entries(1, now=2.0) == [(77, {"role": "assistant", "content": "said this"}),
+                                   (None, {"role": "user", "content": "and this"})])
+check("entries expire like history", ided.entries(1, now=99999.0) == [])
+check("entries of an unknown channel are empty", ided.entries(5) == [])
+
+# A leading `name:` label is the history's format leaking into the reply.
+strip = ca.strip_speaker_label
+NAMES = ["alpha", "wherefrom"]
+check("a plain label is stripped", strip("alpha: hello there", NAMES) == "hello there")
+check("the match ignores case", strip("ALPHA: hello", NAMES) == "hello")
+check("bold name is stripped", strip("**alpha**: hello", NAMES) == "hello")
+check("bold name and colon is stripped", strip("**alpha:** hello", NAMES) == "hello")
+check("italic name is stripped", strip("_alpha_: hello", NAMES) == "hello")
+check("a replying-to parenthetical is stripped",
+      strip("alpha (replying to you): hello", NAMES) == "hello")
+check("surrounding whitespace is tolerated",
+      strip("  alpha  :   hello", NAMES) == "hello")
+check("stacked labels are all stripped",
+      strip("wherefrom: alpha: hello", NAMES) == "hello")
+check("a generic label survives", strip("Note: hello", NAMES) == "Note: hello")
+check("an unknown name survives", strip("bravo: hello", NAMES) == "bravo: hello")
+check("a name inside the sentence survives",
+      strip("alpha said: hello", NAMES) == "alpha said: hello")
+check("a name without a colon survives", strip("alpha is here", NAMES) == "alpha is here")
+check("a label only mid-text survives", strip("hi\nalpha: hello", NAMES) == "hi\nalpha: hello")
+check("a label with nothing after it returns the original",
+      strip("alpha:", NAMES) == "alpha:")
+check("labels stacked over nothing return the original",
+      strip("wherefrom: alpha:  ", NAMES) == "wherefrom: alpha:  ")
+check("no names strips nothing", strip("alpha: hello", []) == "alpha: hello")
+check("names with regex characters are matched literally",
+      strip("a.b (x): hi", ["a.b"]) == "hi" and strip("axb: hi", ["a.b"]) == "axb: hi")
+check("the longer of two overlapping names wins",
+      strip("alpha beta: hi", ["alpha", "alpha beta"]) == "hi")
+
 off = ca.Conversation(max_turns=0, ttl_seconds=1800)
 off.remember(1, "user", "ignored", now=0.0)
 check("0 turns disables memory", off.history(1, now=0.0) == [])

@@ -15,7 +15,7 @@ import queue
 import re
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from datetime import date
 from pathlib import Path
 
@@ -83,8 +83,11 @@ from chat_agent import (
     MentionThrottle,
     ask,
     estimate_tokens,
+    history_image_urls,
     load_agent_context,
     replied_turn,
+    with_images,
+    strip_speaker_label,
 )
 from ambient import (
     DEFAULT_BUFFER_MESSAGES,
@@ -94,6 +97,7 @@ from ambient import (
     DEFAULT_MAX_WAIT_SECONDS,
     DEFAULT_STALE_MESSAGES,
     DEFAULT_THRESHOLD,
+    IMAGE_MARK,
     AmbientLimits,
     ChannelBuffer,
     JudgePrompts,
@@ -105,6 +109,7 @@ from ambient import (
     carries_unreadable,
     flatten,
     count_newer,
+    image_source,
     images_for_reply,
     is_readable,
     judge,
@@ -408,6 +413,8 @@ AUDIO_ENABLED = env_flag("AUDIO_ENABLED", True)
 AUDIO_MAX_BYTES = env_int("AUDIO_MAX_BYTES", 4_000_000)
 
 MAX_SHOWN_MATCHES = 4
+# How many replied-to messages a mention walks up through, nearest first.
+MAX_REPLY_CHAIN = env_int("MAX_REPLY_CHAIN", 10)
 
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 
@@ -906,14 +913,60 @@ async def resolve_reference(message: discord.Message) -> discord.Message | None:
         return replied
     if reference.message_id is None:
         return None
+    cached = discord.utils.get(bot.cached_messages, id=reference.message_id)
+    if cached is not None:
+        return cached
     try:
         return await message.channel.fetch_message(reference.message_id)
     except (discord.NotFound, discord.Forbidden, discord.HTTPException):
         return None
 
 
+async def reply_chain(message: discord.Message, limit: int = MAX_REPLY_CHAIN) -> list[discord.Message]:
+    """The messages `message` replies up through, nearest first. Stops at a gap,
+    a forward, a loop or `limit`."""
+    chain: list[discord.Message] = []
+    seen = {message.id}
+    current = message
+    while len(chain) < limit:
+        reference = getattr(current, "reference", None)
+        # A forward points into another channel, so it isn't part of this thread.
+        if getattr(reference, "type", None) == discord.MessageReferenceType.forward:
+            break
+        parent = await resolve_reference(current)
+        if parent is None or parent.id in seen:
+            break
+        chain.append(parent)
+        seen.add(parent.id)
+        current = parent
+    return chain
+
+
+def bot_names() -> list[str]:
+    user = bot.user
+    if user is None:
+        return []
+    return [n for n in (user.display_name, getattr(user, "name", None)) if n]
+
+
+def drop_speaker_label(text: str, names: Iterable[str]) -> str:
+    """Models copy the `name:` format of the history; the reply must not carry it."""
+    cleaned = strip_speaker_label(text, [*bot_names(), *names])
+    if cleaned != text:
+        log.info("Stripped a speaker label from the reply")
+    return cleaned
+
+
 def image_urls_in(message: discord.Message) -> list[str]:
     return [a.url for a in message.attachments if is_image(a)]
+
+
+def chain_images_in(message: discord.Message) -> list[str]:
+    """A person's pictures; the bot's own are never sent, since an assistant
+    turn can't carry one."""
+    if bot.user is not None and message.author.id == bot.user.id:
+        return []
+    return image_urls_in(message)
 
 
 def audio_format(attachment: discord.Attachment) -> str | None:
@@ -1412,14 +1465,16 @@ async def answer_mention(
     history: list[dict] | None = None,
     who: str = "someone",
     audio: Sequence[tuple[str, str]] = (),
+    names: Iterable[str] = (),
 ) -> tuple[str, bool]:
     """Returns (reply text, worth remembering). Errors are returned, not raised,
     but never enter the conversation history."""
     clips = await fetch_audio(audio)
-    model = model_for(image_urls, clips)
-    tools = AgentTools(
-        image_urls[0] if image_urls else None, who, bool(URL_PATTERN.search(question))
-    )
+    # The history's pictures count too: they pick the model and feed the tool.
+    in_history = history_image_urls(history or [])
+    model = model_for([*image_urls, *in_history], clips)
+    nearest = (image_urls or in_history or [None])[0]
+    tools = AgentTools(nearest, who, bool(URL_PATTERN.search(question)))
 
     try:
         reply = await ask(
@@ -1449,7 +1504,7 @@ async def answer_mention(
         f", tools: {', '.join(reply.tools_used)}" if reply.tools_used else "",
     )
 
-    text = reply.text
+    text = drop_speaker_label(reply.text, names)
     # Models paraphrase the link away, so put it back.
     if tools.top_link and tools.top_link not in text:
         text = f"{text}\n{tools.top_link}"
@@ -1462,7 +1517,8 @@ async def handle_mention(message: discord.Message) -> bool:
     if AGENT_CONTEXT is None or message.author.bot or message.mention_everyone:
         return False
 
-    replied = await resolve_reference(message)
+    chain = await reply_chain(message)
+    replied = chain[0] if chain else None
     replying_to_bot = (
         replied is not None and bot.user is not None and replied.author.id == bot.user.id
     )
@@ -1481,35 +1537,41 @@ async def handle_mention(message: discord.Message) -> bool:
         return True
 
     question = strip_bot_mention(message)
-    # "@bot what is this" as a reply means the image one message up, not this one.
+    # The message's own pictures ride on the question; a chain message's ride on its turn.
     image_urls = image_urls_in(message)
+    chain_images = any(chain_images_in(parent) for parent in chain)
     audio = audio_in(message)
-    if replied is not None:
-        image_urls += [u for u in image_urls_in(replied) if u not in image_urls]
-        audio += [c for c in audio_in(replied) if c not in audio]
+    for parent in chain:
+        audio += [c for c in audio_in(parent) if c not in audio]
     # A voice note on its own is a question, even with nothing typed alongside.
-    if not question and not image_urls and not audio:
+    if not question and not image_urls and not chain_images and not audio:
         await safe_reply(message, NO_QUESTION_REPLY)
         return True
     if not question:
-        question = DESCRIBE_IMAGE_QUESTION if image_urls else DESCRIBE_AUDIO_QUESTION
+        question = (
+            DESCRIBE_IMAGE_QUESTION if image_urls or chain_images else DESCRIBE_AUDIO_QUESTION
+        )
 
     # Channels are shared, so the history has to say who said what.
     speaker = message.author.display_name
     remembered = f"{speaker}: {question}"
-    history = with_replied_context(message, replied)
+    history = with_chain_context(message, chain)
+    names = [speaker, *(parent.author.display_name for parent in chain)]
 
     # Length, never the text: what people say to the bot stays out of the log.
     log.info(
-        "Mention from %s (%d chars, %d image(s), %d clip(s), %d remembered)",
+        "Mention from %s (%d chars, %d image(s), %d clip(s), %d remembered, %d in chain)",
         who,
         len(question),
-        len(image_urls),
+        len(image_urls) + len(history_image_urls(history)),
         len(audio),
         len(history),
+        len(chain),
     )
     async with message.channel.typing():
-        answer, keep = await answer_mention(remembered, image_urls, history, who, audio)
+        answer, keep = await answer_mention(
+            remembered, image_urls, history, who, audio, names
+        )
 
     sent = await safe_reply(message, answer)
     if keep:
@@ -1520,18 +1582,35 @@ async def handle_mention(message: discord.Message) -> bool:
     return True
 
 
-def with_replied_context(
-    message: discord.Message, replied: discord.Message | None
+def with_chain_context(
+    message: discord.Message, chain: Sequence[discord.Message]
 ) -> list[dict]:
-    """The channel's memory, plus the replied-to message when it isn't in it."""
-    history = conversations.history(message.channel.id)
-    if replied is None or conversations.knows(message.channel.id, replied.id):
-        return history
-    text = flatten(replied.clean_content, MAX_QUESTION_CHARS)
-    if not text:
-        return history
-    from_bot = bot.user is not None and replied.author.id == bot.user.id
-    return history + [replied_turn(replied.author.display_name, text, from_bot)]
+    """The channel's memory plus each chain message it lacks, in snowflake order."""
+    key = message.channel.id
+    entries = conversations.entries(key)
+    for parent in reversed(chain):
+        from_bot = bot.user is not None and parent.author.id == bot.user.id
+        images = chain_images_in(parent)
+        if conversations.knows(key, parent.id):
+            if images:
+                entries = [
+                    (mid, with_images(turn, images) if mid == parent.id else turn)
+                    for mid, turn in entries
+                ]
+            continue
+        text = flatten(parent.clean_content, MAX_QUESTION_CHARS)
+        if not text and images:
+            text = IMAGE_MARK
+        if not text:
+            continue
+        turn = replied_turn(parent.author.display_name, text, from_bot, images)
+        # Entries with no id (a failed send) keep their place.
+        at = next(
+            (i for i, (mid, _) in enumerate(entries) if mid is not None and mid > parent.id),
+            len(entries),
+        )
+        entries.insert(at, (parent.id, turn))
+    return [turn for _, turn in entries]
 
 
 def to_record(message: discord.Message) -> MessageRecord:
@@ -1732,7 +1811,9 @@ async def compose_ambient(
         return "", 0.0, None
     images = images_for_reply(records, target)
     clips = await fetch_audio(audio_for_reply(records, target))
-    history = build_reply_history(records, bot.user.id if bot.user else 0)
+    history = build_reply_history(
+        records, bot.user.id if bot.user else 0, image_source(records, target)
+    )
     # Typing means "I've decided to speak": never while judging, never observing.
     typing = channel.typing() if AMBIENT_MODE == "reply" else contextlib.nullcontext()
 
@@ -1745,7 +1826,6 @@ async def compose_ambient(
                 api_key=OPENROUTER_API_KEY,
                 model=model_for(images, clips),
                 max_tokens=OPENROUTER_MAX_TOKENS,
-                image_urls=images,
                 max_price=OPENROUTER_MAX_PRICE,
                 max_context_tokens=MAX_CONTEXT_TOKENS,
                 history=history,
@@ -1755,7 +1835,8 @@ async def compose_ambient(
         log.info("Ambient reply failed, staying quiet: %s", describe_chat_failure(exc))
         return "", 0.0, None
 
-    return reply.text.strip()[:DISCORD_MESSAGE_LIMIT], reply.cost, reply.model
+    text = drop_speaker_label(reply.text.strip(), (r.author for r in records))
+    return text[:DISCORD_MESSAGE_LIMIT], reply.cost, reply.model
 
 
 async def post_ambient(
