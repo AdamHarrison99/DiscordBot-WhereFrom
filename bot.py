@@ -415,6 +415,8 @@ AUDIO_MAX_BYTES = env_int("AUDIO_MAX_BYTES", 4_000_000)
 MAX_SHOWN_MATCHES = 4
 # How many replied-to messages a mention walks up through, nearest first.
 MAX_REPLY_CHAIN = env_int("MAX_REPLY_CHAIN", 10)
+# Seconds a signed attachment link must still have left; the model fetches it after us.
+ATTACHMENT_EXPIRY_MARGIN = 300
 
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 
@@ -901,6 +903,17 @@ def mentions_bot(message: discord.Message) -> bool:
     return any(form in message.content for form in bot_mention_forms())
 
 
+def url_expired(url: str, margin: float = ATTACHMENT_EXPIRY_MARGIN) -> bool:
+    """Discord's signed CDN links carry their expiry as hex seconds in `ex`.
+    A link without a readable one is taken as not expiring."""
+    match = re.search(r"[?&]ex=([0-9a-fA-F]+)", url)
+    return match is not None and int(match.group(1), 16) < time.time() + margin
+
+
+def attachments_expired(message: discord.Message) -> bool:
+    return any(url_expired(a.url) for a in message.attachments)
+
+
 async def resolve_reference(message: discord.Message) -> discord.Message | None:
     """The message being replied to. Discord usually inlines it; fetch covers the
     rest, including messages older than this process."""
@@ -914,7 +927,8 @@ async def resolve_reference(message: discord.Message) -> discord.Message | None:
     if reference.message_id is None:
         return None
     cached = discord.utils.get(bot.cached_messages, id=reference.message_id)
-    if cached is not None:
+    # A cached copy keeps the URLs it was signed with, which die after about a day.
+    if cached is not None and not attachments_expired(cached):
         return cached
     try:
         return await message.channel.fetch_message(reference.message_id)

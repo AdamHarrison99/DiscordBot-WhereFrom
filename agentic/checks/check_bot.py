@@ -424,6 +424,44 @@ via_cache.channel = fake_channel()
 check("a cached parent is used without a fetch",
       asyncio.run(B.reply_chain(via_cache)) == [cached])
 B.bot._connection._messages = None
+# A cached message is only as good as the signed links on it.
+import time as _time
+def signed(offset):
+    return f"https://cdn/p.png?ex={int(_time.time() + offset):x}&is=1&hm=2"
+
+def cached_parent(*urls, id=78):
+    atts = [types.SimpleNamespace(url=u, filename="p.png", content_type="image/png") for u in urls]
+    return replied_message(id=id, attachments=atts, author_id=888, text="cached")
+
+def walk_cached(parent):
+    B.bot._connection._messages = deque([parent])
+    fetched = []
+    async def fetch(mid):
+        fetched.append(mid)
+        return replied_message(id=mid, author_id=888, text="fetched")
+    start = Msg("x", reference=ref(resolved=None, message_id=parent.id))
+    start.channel = fake_channel(fetch)
+    got = asyncio.run(B.reply_chain(start))
+    B.bot._connection._messages = None
+    return got, fetched
+
+fresh = cached_parent(signed(3600))
+got, fetched = walk_cached(fresh)
+check("a cached parent with fresh links is used without a fetch", got == [fresh] and fetched == [])
+got, fetched = walk_cached(cached_parent(signed(-3600)))
+check("a cached parent with an expired link is fetched instead",
+      fetched == [78] and got[0].content == "fetched")
+got, fetched = walk_cached(cached_parent(signed(B.ATTACHMENT_EXPIRY_MARGIN - 60)))
+check("a link about to expire counts as expired", fetched == [78])
+got, fetched = walk_cached(cached_parent(signed(3600), signed(-3600)))
+check("one expired link among several is enough to fetch", fetched == [78])
+plain = cached_parent("https://cdn/p.png", "https://cdn/p.png?ex=zz&is=1")
+got, fetched = walk_cached(plain)
+check("links without a readable expiry count as fresh", got == [plain] and fetched == [])
+bare = cached_parent()
+got, fetched = walk_cached(bare)
+check("a cached parent with no attachments is used without a fetch",
+      got == [bare] and fetched == [])
 
 # A label the model copies from the history never reaches the channel or memory.
 class LogTap(logging.Handler):
