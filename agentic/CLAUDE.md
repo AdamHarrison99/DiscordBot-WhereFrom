@@ -438,6 +438,20 @@ behind it, not the runner itself.
   `thinkingmachines/inkling-small` and `google/gemma-4-26b-a4b-it` both play its crude edge
   much harder than the Gemini models did. The edge is intended
   (`memory/persona-tone-is-intended.md`), so pick on capability and price, not on tone.
+- **`xiaomi/mimo-v2.6-pro` replaced `mimo-v2.6-flash` for text, images and audio.** Measured
+  2026-12-20 with `probe_media.py`, tools on. On the band image (6 trials) Flash invented a
+  different subject almost every time and four times opened with a `name:` speaker prefix; Pro
+  ran `find_image_source` on 4, described 2 and got one of those right. Audio 3/3 heard and
+  source mode 3/3 called the tool on Pro, with `reasoning: {"enabled": false}` accepted. A
+  crude roast request was answered all 3 times by Pro, with no softening; Flash once claimed
+  there was no picture. About 3× Flash per token. Flash stays as the media fallback.
+- **The account's zero-retention policy decides the shortlist.** Checked 2026-12-20 against
+  `/api/v1/models/user`: every Google and Qwen audio model is excluded, which leaves only
+  the MiMo family, `perceptron/perceptron-mk1.5`, `thinkingmachines/inkling-small`,
+  `thinkingmachines/inkling` and `meta/muse-spark-open` with audio, vision and tools; the
+  last two cost about 10× Flash. `xiaomi/mimo-v2.5` has left the catalogue, so it was taken
+  out of the audio chain. `deepseek/deepseek-v4.1-flash` is the text fallback only: no audio
+  input, and it scores below Flash with reasoning off.
 - **`audio_tokens` is not a universal signal.** Gemini itemises it, `xiaomi/mimo-v2.5` and
   `thinkingmachines/inkling-small` report 0 while transcribing the clip correctly. Absence
   proves nothing about whether the audio arrived.
