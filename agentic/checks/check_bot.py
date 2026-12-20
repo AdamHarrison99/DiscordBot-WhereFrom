@@ -463,6 +463,53 @@ got, fetched = walk_cached(bare)
 check("a cached parent with no attachments is used without a fetch",
       got == [bare] and fetched == [])
 
+# Discord's inlined copy sits on a cached message just as long, so it expires too.
+def walk_inlined(url):
+    inlined = cached_parent(url, id=79)
+    middle = replied_message(id=80, author_id=888, text="no picture")
+    middle.reference = ref(resolved=inlined, message_id=79)
+    fetched = []
+    async def fetch(mid):
+        fetched.append(mid)
+        return replied_message(id=mid, author_id=888, text="fetched")
+    middle.channel = fake_channel(fetch)
+    start = Msg("x", reference=ref(resolved=middle, message_id=80))
+    start.channel = fake_channel(fetch)
+    return inlined, asyncio.run(B.reply_chain(start)), fetched
+
+inlined, got, fetched = walk_inlined(signed(3600))
+check("an inlined parent with a fresh link is used without a fetch",
+      got[1] is inlined and fetched == [])
+inlined, got, fetched = walk_inlined(signed(-3600))
+check("an inlined parent with an expired link is fetched instead",
+      fetched == [79] and got[1].content == "fetched")
+
+# Only a message meant for the bot pays for the walk past the first hop.
+def walk_handled(text, limit=4):
+    fetched = []
+    async def fetch(mid):
+        fetched.append(mid)
+        parent = replied_message(id=mid, author_id=888, text=f"line {mid}")
+        parent.reference = ref(message_id=mid - 1) if mid > 301 else None
+        parent.channel = fake_channel(fetch)
+        return parent
+    tip = asyncio.run(fetch(305))
+    fetched.clear()
+    fresh_throttle(limit); fresh_memory(); calls.clear()
+    handled = asyncio.run(run(Msg(text, reference=ref(resolved=tip, message_id=305))))
+    return handled, fetched
+
+handled, fetched = walk_handled("ok")
+check("a reply between other people walks no further than its parent",
+      handled is False and fetched == [])
+handled, fetched = walk_handled(f"{MENTION} thoughts?")
+check("a mention walks the rest, fetching each message once",
+      handled is True and fetched == [304, 303, 302, 301])
+check("the whole chain reaches the model, oldest first",
+      [text_of(t) for t in calls[0][2]] == [f"user888: line {n}" for n in range(301, 306)])
+handled, fetched = walk_handled(f"{MENTION} thoughts?", limit=0)
+check("a throttled mention doesn't walk the chain", handled is True and fetched == [])
+
 # A label the model copies from the history never reaches the channel or memory.
 class LogTap(logging.Handler):
     def __init__(self): super().__init__(); self.lines = []

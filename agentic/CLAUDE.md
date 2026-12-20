@@ -256,8 +256,10 @@ behind it, not the runner itself.
   to the bot's answer puts the picture two hops up; with one hop the model never saw it and
   made the details up. `reply_chain` follows `reference` upward, nearest first, up to
   `MAX_REPLY_CHAIN` (10), through `resolve_reference`, which tries the client cache before a
-  fetch; it stops at a gap, a forward, a loop or the limit. **A cached message is skipped when
-  any attachment link on it is expired or within `ATTACHMENT_EXPIRY_MARGIN` of it**: Discord
+  fetch; it stops at a gap, a forward, a loop or the limit. `handle_mention` walks one hop to
+  see whether the message is for the bot, and the rest only once it is and isn't throttled:
+  each hop can cost a fetch, and every reply in every channel comes through there. **A cached
+  message, or the copy Discord inlined on one, is skipped when any attachment link on it is expired or within `ATTACHMENT_EXPIRY_MARGIN` of it**: Discord
   signs CDN links with an `ex` expiry about a day out, a cached copy keeps the links it arrived
   with, and OpenRouter answers a dead one with a 404 that fails the whole reply. Only a fetch
   re-signs them. Clips come from the message first,
@@ -629,7 +631,7 @@ is unit-tested offline. The SauceNAO fallback landed after that and has **not** 
 verified live.
 
 **@-mention chat is built and works live** (`chat_agent.py`, `plans/MENTION_AGENT_PLAN.md`).
-849 offline checks (192 `chat_agent`, 258 `bot.py` wiring against faked messages, 36
+855 offline checks (192 `chat_agent`, 264 `bot.py` wiring against faked messages, 36
 `web_search`, 68 `page_reader`, 295 `ambient`), plus both paths verified end-to-end
 against the real API — text and an image correctly described, $0.0001–0.002 a reply. `agent_context.md` is read
 at startup only — there is deliberately no reload command, so a personality edit needs a

@@ -922,12 +922,12 @@ async def resolve_reference(message: discord.Message) -> discord.Message | None:
         return None
 
     replied = reference.resolved
-    if isinstance(replied, discord.Message):
+    # A copy held in memory keeps the URLs it was signed with, which die after about a day.
+    if isinstance(replied, discord.Message) and not attachments_expired(replied):
         return replied
     if reference.message_id is None:
         return None
     cached = discord.utils.get(bot.cached_messages, id=reference.message_id)
-    # A cached copy keeps the URLs it was signed with, which die after about a day.
     if cached is not None and not attachments_expired(cached):
         return cached
     try:
@@ -936,12 +936,16 @@ async def resolve_reference(message: discord.Message) -> discord.Message | None:
         return None
 
 
-async def reply_chain(message: discord.Message, limit: int = MAX_REPLY_CHAIN) -> list[discord.Message]:
+async def reply_chain(
+    message: discord.Message,
+    limit: int = MAX_REPLY_CHAIN,
+    known: Sequence[discord.Message] = (),
+) -> list[discord.Message]:
     """The messages `message` replies up through, nearest first. Stops at a gap,
-    a forward, a loop or `limit`."""
-    chain: list[discord.Message] = []
-    seen = {message.id}
-    current = message
+    a forward, a loop or `limit`. `known` is the part already walked."""
+    chain = list(known)
+    seen = {message.id, *(parent.id for parent in chain)}
+    current = chain[-1] if chain else message
     while len(chain) < limit:
         reference = getattr(current, "reference", None)
         # A forward points into another channel, so it isn't part of this thread.
@@ -1531,7 +1535,8 @@ async def handle_mention(message: discord.Message) -> bool:
     if AGENT_CONTEXT is None or message.author.bot or message.mention_everyone:
         return False
 
-    chain = await reply_chain(message)
+    # One hop says whether this is ours; the rest can cost a fetch each.
+    chain = await reply_chain(message, limit=1)
     replied = chain[0] if chain else None
     replying_to_bot = (
         replied is not None and bot.user is not None and replied.author.id == bot.user.id
@@ -1550,6 +1555,8 @@ async def handle_mention(message: discord.Message) -> bool:
             pass
         return True
 
+    if chain:
+        chain = await reply_chain(message, known=chain)
     question = strip_bot_mention(message)
     # The message's own pictures ride on the question; a chain message's ride on its turn.
     image_urls = image_urls_in(message)
